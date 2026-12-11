@@ -1,13 +1,25 @@
+<div align="center">
+
+<sub>INSTAGRAM WEB　/　JAVASCRIPT</sub>
+
 # Instagram DM Cleaner
 
-Un panneau pour repérer ses propres messages dans la conversation Instagram ouverte et en annuler l’envoi.
+Retrouve tes messages dans un vieux fil, même quand il faut remonter loin.
 
-## Premier passage
+</div>
 
-1. Lire le [script](./instagram-dm-cleaner.js) et adapter la constante `ACCOUNT` au pseudo du compte connecté.
-2. Ouvrir la conversation sur Instagram Web avec l’interface en français, puis exécuter le script dans la console du navigateur.
-3. Lancer le scan pour obtenir une estimation des messages détectés pendant le parcours.
-4. Vérifier la conversation affichée avant de confirmer le nettoyage.
+**[Ouvrir le script](./instagram-dm-cleaner.js)** · [Premier scan](#premier-scan) · [Retirer des messages](#retirer-des-messages)
 
-> [!IMPORTANT]
-> Arrêter le parcours ne restaure pas les messages dont l’envoi a déjà été annulé.
+## Premier scan
+
+1. Dans une copie du script, remplace la valeur de `ACCOUNT` par ton pseudo Instagram. C’est le nom que le panneau utilise pour reconnaître tes messages.
+2. Ouvre la conversation sur Instagram Web en français. Dans la console du navigateur, exécute ta copie du script.
+3. Clique sur **Scanner**. Le panneau part des messages récents et remonte le fil à mesure qu’Instagram charge l’historique.
+
+> **Comment lire le compteur ?** Si tu vois **≈ 42**, le scan a repéré environ 42 de tes messages pendant son passage. Tu peux t’arrêter là.
+
+## Retirer des messages
+
+Vérifie le pseudo et le fil indiqués dans le panneau. Règle le délai entre deux retraits, puis choisis **Nettoyer → Confirmer le retrait**. Le compteur de retraits suit la progression.
+
+**Arrêter** interrompt le parcours. Si Instagram affiche encore sa propre confirmation, choisis **Annuler**. Un retrait déjà envoyé peut aboutir après l’arrêt.
