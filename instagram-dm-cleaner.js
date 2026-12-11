@@ -124,6 +124,7 @@
       res = await fetch("/api/graphql", {
         method: "POST",
         credentials: "include",
+        signal: task.abort.signal,
         headers: {
           ...S.headers,
           "content-type": "application/x-www-form-urlencoded",
@@ -132,9 +133,14 @@
         body: p.toString(),
       });
     } catch (netErr) {
+      if (netErr.name === "AbortError" || task.stopped) {
+        throw Object.assign(new Error("Stopped."), { stop: true });
+      }
       console.error("[InstaCleaner] Erreur réseau :", netErr);
       return null;
     }
+
+    check(task);
 
     if (res.status === 429) {
       const elapsedSec = ((performance.now() - startTs) / 1000).toFixed(2);
@@ -145,6 +151,8 @@
     }
 
     const text = await res.text();
+    check(task);
+
     let json = null;
     try { json = JSON.parse(text.replace(/^for \(;;\);/, "").split("\n")[0]); } catch {}
 
@@ -184,14 +192,16 @@
     __relay_internal__pv__IGDStoryReplyGroupingEnabledrelayprovider: false,
   });
 
-  async function scanAll(task, fbid, onBatch) {
+  async function scanAll(task, fbid, silent = false) {
     const mine = [];
     const seen = new Set();
     const others = new Set();
     let me = "";
     let cursor = null;
     let first = 100;
+
     while (true) {
+      check(task);
       let page = null;
       try {
         const raw = await gql(task, "IGDMessageListOffMsysQuery", DOC_LIST, listVars(fbid, cursor, first));
@@ -200,6 +210,7 @@
         if (e.stop || e.is429) throw e;
         console.error("[InstaCleaner] Erreur scan :", e);
       }
+      check(task);
       if (!page && first > 20) {
         first = first === 100 ? 50 : 20;
         continue;
@@ -208,7 +219,7 @@
         console.error("[InstaCleaner] Impossible de lire la page de conversation.");
         break;
       }
-      const batch = [];
+
       for (const n of page.nodes) {
         const author = String(n.sender?.igid || "");
         const username = n.sender?.user_dict?.username;
@@ -219,16 +230,18 @@
         if (username) me = username;
         if (n.tombstone_reason || seen.has(n.message_id)) continue;
         seen.add(n.message_id);
-        const item = { id: n.message_id, text: n.text_body || `[${n.content_type}]` };
-        mine.push(item);
-        batch.push(item);
+        mine.push({ id: n.message_id, text: n.text_body || `[${n.content_type}]` });
       }
+
       found = mine.length;
-      if (onBatch) onBatch(batch, !page.next);
-      else set("scanning", String(found), "messages found so far");
+      if (!silent) {
+        set("scanning", String(found), "messages found so far");
+      }
+
       if (!page.next) break;
       cursor = page.next;
     }
+
     return { mine, others: [...others], me };
   }
 
@@ -372,8 +385,6 @@
       #big{font:700 38px/1.1 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--accent);
         overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       #sub{margin-top:4px;color:#93a0af;overflow-wrap:anywhere}
-      .bar{height:6px;margin-top:14px;background:#1c232c;border-radius:99px;overflow:hidden}
-      #fill{height:100%;width:0;border-radius:99px;background:var(--accent);transition:width .1s ease}
       .actions{display:flex;gap:8px;margin-top:18px}
       .actions button{padding:11px 14px;font-weight:600}
       #primary{flex:1.5;color:#0c1f17;background:var(--accent)}
@@ -403,7 +414,6 @@
       <main>
         <div class="row"><div class="spinner" id="spinner" hidden></div><div id="big"></div></div>
         <div id="sub"></div>
-        <div class="bar" id="bar" hidden><div id="fill"></div></div>
         <div class="actions">
           <button id="primary"></button><button id="secondary" hidden></button>
         </div>
@@ -426,6 +436,7 @@
   let startTs = 0;
   let endTs = 0;
   let scanned = null;
+  let remainingIds = null; // Liste des IDs restants en cas de Stop/Resume
   let destroyed = false;
 
   function set(nextPhase, big, sub) {
@@ -491,10 +502,6 @@
     $("#big").textContent = vBig;
     $("#sub").textContent = vSub;
 
-    const showBar = ["cleaning", "paused", "stopped", "done"].includes(phase) && total > 0;
-    $("#bar").hidden = !showBar;
-    $("#fill").style.width = `${phase === "done" ? 100 : pct}%`;
-
     const primary = $("#primary");
     const secondary = $("#secondary");
     primary.className = "";
@@ -538,6 +545,7 @@
     }
 
     const tab = phase === "cleaning" || phase === "paused" ? `⏳ ${pct}% · ${baseTitle}`
+      : phase === "scanning" ? `🔍 ${found ?? 0} · ${baseTitle}`
       : phase === "done" ? `✓ Done · ${baseTitle}` : baseTitle;
     if (document.title !== tab) document.title = tab;
   }
@@ -545,6 +553,13 @@
   function idleView() {
     if (!current) return set("idle", "No chat", "Open a conversation to begin.");
     set("idle", "Ready", "Scan this chat to count your messages.");
+  }
+
+  function abortCurrentJob() {
+    if (!job) return;
+    job.stopped = true;
+    try { job.abort.abort(); } catch {}
+    job = null;
   }
 
   function sync() {
@@ -555,13 +570,13 @@
       else render();
       return;
     }
-    if (job) job.stopped = true;
+    abortCurrentJob();
     current = next;
-    job = null;
     found = null;
     removed = failed = total = 0;
     startTs = endTs = 0;
     scanned = null;
+    remainingIds = null;
     idleView();
   }
 
@@ -575,8 +590,7 @@
 
   function destroy() {
     destroyed = true;
-    if (job) job.stopped = true;
-    job = null;
+    abortCurrentJob();
     clearInterval(syncInterval);
     window.removeEventListener("popstate", sync);
     document.title = baseTitle;
@@ -655,6 +669,7 @@
   }
 
   function progress() {
+    if (destroyed || !job || job.stopped) return;
     const processed = removed + failed;
     const pct = total ? Math.min(100, Math.round(processed / total * 100)) : 0;
     const elapsedSec = Math.max(0.05, (performance.now() - startTs) / 1000);
@@ -662,7 +677,7 @@
     set("cleaning", `${pct}%`, `${processed} / ${total} · ${rps} req/s (${INITIAL_CONCURRENCY} workers)`);
   }
 
-  async function run(type) {
+  async function run(type, isResume = false) {
     sync();
     if (destroyed || !current || job) return;
     if (!S.tpl && !extractParams()) {
@@ -680,77 +695,99 @@
     }
 
     lastRun = type;
-    const task = { type, thread: current, stopped: false };
+    const task = { type, thread: current, stopped: false, abort: new AbortController() };
     job = task;
-    removed = failed = total = totalHttpReqs = 0;
+
+    if (!isResume) {
+      removed = failed = total = totalHttpReqs = 0;
+      remainingIds = null;
+    } else {
+      totalHttpReqs = 0;
+    }
     startTs = performance.now();
     endTs = 0;
     if (type === "scan") found = 0;
 
     try {
       let result;
-      if (type === "clean" && scanned?.thread === current && scanned.result) {
+      let queue;
+
+      if (type === "clean" && isResume && remainingIds?.length) {
+        queue = [...remainingIds];
+      } else if (type === "clean" && scanned?.thread === current && scanned.result) {
         result = scanned.result;
+        queue = [...result.mine];
       } else {
         set("scanning", "0", "messages found so far");
         result = await findThread(task);
         scanned = { thread: current, others: result.others, result };
+        queue = [...result.mine];
       }
-      found = result.mine.length;
 
       if (type === "scan") {
+        found = result.mine.length;
         endTs = performance.now();
         const scanSec = ((endTs - startTs) / 1000).toFixed(2);
         if (!found) return set("done", "Clean", `0 message (${scanSec}s)`);
         return set("ready", String(found), `message${s(found)} trouvé${s(found)} en ${scanSec}s`);
       }
 
-      scanned = { thread: current, others: result.others, result: null };
+      scanned = { thread: current, others: scanned?.others || result?.others || [], result: null };
       startTs = performance.now();
       totalHttpReqs = 0;
 
       if (!S.longIds[current]) {
         set("cleaning", "…", "Preparing");
-        if (!result.me) {
+        if (!result?.me) {
           console.error("[InstaCleaner] Aucun de tes messages trouvé pour récupérer le longId.");
           return idleView();
         }
         const ok = await learnLongId(task, result.me);
         if (!ok) return idleView();
         removed = 1;
-        result = await scanAll(task, S.threads[current]);
-        scanned = { thread: current, others: result.others, result: null };
+        result = await scanAll(task, S.threads[current], true);
+        queue = [...result.mine];
       }
 
-      total = removed + result.mine.length;
-      found = total;
-      let idx = 0;
+      if (!isResume) {
+        total = removed + queue.length;
+        found = total;
+      }
+      remainingIds = queue;
+      const doneSet = new Set();
       progress();
 
-      // Pool de 40 workers parallèles sans aucun délai
       const worker = async () => {
         while (true) {
           check(task);
-          const i = idx++;
-          if (i >= result.mine.length) break;
+          const item = queue.shift();
+          if (!item) break;
 
           const res = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
-            message_id: result.mine[i].id,
+            message_id: item.id,
             send_data: { thread_id: S.longIds[current] },
           });
 
+          check(task);
+
           if (res?.data?.direct_unsend_message === true) {
             removed++;
+            doneSet.add(item.id);
           } else {
             failed++;
-            console.error(`[InstaCleaner] Échec suppression msg ${result.mine[i].id}`, res);
+            doneSet.add(item.id);
+            console.error(`[InstaCleaner] Échec suppression msg ${item.id}`, res);
           }
+          // Met à jour la liste restante en cas de Stop
+          remainingIds = remainingIds.filter(m => !doneSet.has(m.id));
           progress();
         }
       };
 
       await Promise.all(Array.from({ length: INITIAL_CONCURRENCY }, () => worker()));
 
+      check(task);
+      remainingIds = null;
       endTs = performance.now();
       const totalSec = ((endTs - startTs) / 1000).toFixed(2);
       const rps = (totalHttpReqs / Math.max(0.05, totalSec)).toFixed(1);
@@ -759,6 +796,7 @@
     } catch (error) {
       if (!destroyed && job === task && !error.stop) {
         task.stopped = true;
+        try { task.abort.abort(); } catch {}
         endTs = performance.now();
         if (error.is429) {
           set("error", "429 Rate Limit", error.message);
@@ -776,11 +814,11 @@
   function stop() {
     if (!job) return;
     const cleaning = job.type === "clean";
-    job.stopped = true;
-    job = null;
+    abortCurrentJob();
     endTs = performance.now();
     if (cleaning) {
-      set("stopped", "Stopped", `${removed} deleted · ${Math.max(0, total - removed - failed)} left`);
+      const left = remainingIds ? remainingIds.length : Math.max(0, total - removed - failed);
+      set("stopped", "Stopped", `${removed} deleted · ${left} left`);
     } else {
       found = null;
       idleView();
@@ -793,10 +831,10 @@
       case "idle": return void run("scan");
       case "scanning": case "cleaning": case "paused": return stop();
       case "ready": return set("confirm", "Delete?", `${found} message${s(found)}, for everyone. This can't be undone.`);
-      case "confirm": return void run("clean");
+      case "confirm": return void run("clean", false);
       case "done": return void run("scan");
-      case "stopped": return void run("clean");
-      case "error": return void run(lastRun);
+      case "stopped": return void run("clean", true);
+      case "error": return void run(lastRun, lastRun === "clean" && !!remainingIds?.length);
     }
   };
 
