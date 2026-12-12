@@ -2,9 +2,9 @@
   "use strict";
 
   const ID = "insta-cleaner-graphql-v4";
-  const DOC_LIST = "40483612347953686";   // IGDMessageListOffMsysQuery
+  const DOC_LIST = "40498074069838002";   // IGDMessageListOffMsysQuery
   const DOC_UNSEND = "26948700068153789"; // IGDMessageUnsendDialogOffMsysMutation
-  const INITIAL_CONCURRENCY = 40;         // 40 workers simultanés HTTP/2
+  const INITIAL_CONCURRENCY = 40;
   const CONTROL = 'button,[role="button"],[role="menuitem"]';
   const PREFIXES = ["voir plus d'options pour le message de ", "see more options for message from "];
   const REMOVE = ["retirer", "annuler l'envoi", "annuler l'envoi du message", "unsend", "remove"];
@@ -23,9 +23,17 @@
   const ME = cookie("ds_user_id");
   if (!ME) return console.warn("[InstaCleaner] Log in to instagram.com first.");
 
-  /* ---------- Spy: learns request parameters from the page's own traffic ---------- */
+  /* ---------- Passive request observation & Relay Jump Interceptor ---------- */
 
-  const S = (window.__igc = window.__igc || { tpl: null, headers: {}, threads: {}, longIds: {}, hooked: false });
+  const S = (window.__igc = window.__igc || {
+    tpl: null,
+    headers: {},
+    threads: {},
+    longIds: {},
+    pageThreadIds: {},
+    jumpHijack: null,
+    hooked: false,
+  });
 
   function extractParams() {
     if (S.tpl) return true;
@@ -57,10 +65,13 @@
   extractParams();
 
   function learn(body, headers) {
+    if (typeof body !== "string") return;
     const p = new URLSearchParams(body);
     if (!p.get("fb_dtsg")) return;
     S.tpl = p.toString();
-    S.headers = { ...headers };
+    if (headers && Object.keys(headers).length) {
+      S.headers = { ...S.headers, ...headers };
+    }
     let v = {};
     try { v = JSON.parse(p.get("variables") || "{}"); } catch {}
     const name = p.get("fb_api_req_friendly_name");
@@ -72,16 +83,29 @@
     }
   }
 
+  function isSlideMessagePagination(body) {
+    if (typeof body !== "string") return false;
+    const p = new URLSearchParams(body);
+    const name = p.get("fb_api_req_friendly_name") || "";
+    const vars = p.get("variables") || "";
+    return (name.includes("IGDMessageList") || name.includes("SlideThread")) &&
+           (vars.includes('"after"') || vars.includes('"before"') || vars.includes('"id"'));
+  }
+
   if (!S.hooked) {
     S.hooked = true;
     const origOpen = XMLHttpRequest.prototype.open;
     const origSend = XMLHttpRequest.prototype.send;
     const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-    S.restoreXHR = () => {
+    const origFetch = window.fetch;
+
+    S.restoreNetwork = () => {
       XMLHttpRequest.prototype.open = origOpen;
       XMLHttpRequest.prototype.send = origSend;
       XMLHttpRequest.prototype.setRequestHeader = origSetHeader;
+      window.fetch = origFetch;
     };
+
     XMLHttpRequest.prototype.open = function (method, url) {
       this._u = String(url);
       this._h = {};
@@ -93,10 +117,118 @@
     };
     XMLHttpRequest.prototype.send = function (body) {
       try {
-        if (this._u?.includes("/api/graphql") && typeof body === "string") learn(body, this._h);
+        if (this._u?.includes("/api/graphql") && typeof body === "string") {
+          learn(body, this._h);
+          if (S.jumpHijack && isSlideMessagePagination(body)) {
+            const hijack = S.jumpHijack;
+            S.jumpHijack = null;
+            hijack.getPayload().then(payload => {
+              if (!payload) return origSend.call(this, body);
+              hijack.consumed = true;
+              Object.defineProperty(this, "readyState", { get: () => 4 });
+              Object.defineProperty(this, "status", { get: () => 200 });
+              Object.defineProperty(this, "statusText", { get: () => "OK" });
+              Object.defineProperty(this, "responseText", { get: () => payload });
+              Object.defineProperty(this, "response", { get: () => payload });
+              setTimeout(() => {
+                this.dispatchEvent(new Event("readystatechange"));
+                this.dispatchEvent(new Event("load"));
+                this.dispatchEvent(new Event("loadend"));
+              }, 10);
+            }).catch(() => origSend.call(this, body));
+            return;
+          }
+        }
       } catch {}
       return origSend.apply(this, arguments);
     };
+
+    window.fetch = async function (input, init) {
+      const url = typeof input === "string" ? input : input?.url || "";
+      let body = typeof init?.body === "string" ? init.body : "";
+      if (!body && input instanceof Request && url.includes("/api/graphql")) {
+        try { body = await input.clone().text(); } catch {}
+      }
+
+      if (url.includes("/api/graphql") && body) {
+        try {
+          const hdrs = {};
+          const rawHeaders = init?.headers || (input instanceof Request ? input.headers : null);
+          if (rawHeaders) {
+            if (rawHeaders instanceof Headers) {
+              rawHeaders.forEach((v, k) => { hdrs[k.toLowerCase()] = v; });
+            } else {
+              for (const [k, v] of Object.entries(rawHeaders)) hdrs[k.toLowerCase()] = v;
+            }
+          }
+          learn(body, hdrs);
+
+          if (S.jumpHijack && isSlideMessagePagination(body)) {
+            const hijack = S.jumpHijack;
+            S.jumpHijack = null;
+            const payload = await hijack.getPayload();
+            if (payload) {
+              hijack.consumed = true;
+              return new Response(payload, {
+                status: 200,
+                headers: { "content-type": "application/json; charset=utf-8" },
+              });
+            }
+          }
+        } catch {}
+      }
+
+      return origFetch.apply(this, arguments);
+    };
+  }
+
+  function harvestThreadCandidatesFromFiber() {
+    const prioritized = new Set();
+    const secondary = new Set();
+    const roots = [
+      document.querySelector('[role="main"]'),
+      document.querySelector('[role="grid"]'),
+      document.body,
+    ].filter(Boolean);
+
+    const seenObjs = new WeakSet();
+
+    function scanObj(obj, depth = 0) {
+      if (!obj || typeof obj !== "object" || depth > 5 || seenObjs.has(obj)) return;
+      seenObjs.add(obj);
+      for (const [k, v] of Object.entries(obj)) {
+        const strVal = (typeof v === "string" && /^\d{10,25}$/.test(v))
+          ? v
+          : (typeof v === "number" && Number.isSafeInteger(v) && v > 1e11)
+            ? String(v)
+            : null;
+
+        if (strVal && strVal !== ME) {
+          if (/thread|fbid|msys|chat|conversation/i.test(k)) {
+            prioritized.add(strVal);
+          } else if (/id|pk|key|target/i.test(k)) {
+            secondary.add(strVal);
+          }
+        } else if (v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Element)) {
+          scanObj(v, depth + 1);
+        }
+      }
+    }
+
+    for (const rootEl of roots) {
+      const elements = [rootEl, ...rootEl.querySelectorAll("*")].slice(0, 140);
+      for (const el of elements) {
+        const fk = Object.keys(el).find(k => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
+        if (!fk) continue;
+        let fiber = el[fk];
+        for (let d = 0; fiber && d < 22; d++, fiber = fiber.return) {
+          if (fiber.memoizedProps) scanObj(fiber.memoizedProps);
+          if (fiber.memoizedState) scanObj(fiber.memoizedState);
+        }
+      }
+    }
+
+    return [...prioritized, ...secondary];
   }
 
   const previous = document.getElementById(ID);
@@ -111,7 +243,7 @@
   let totalHttpReqs = 0;
 
   async function gql(task, name, doc, variables) {
-    check(task);
+    if (task) check(task);
     totalHttpReqs++;
     const p = new URLSearchParams(S.tpl);
     p.set("fb_api_req_friendly_name", name);
@@ -124,7 +256,7 @@
       res = await fetch("/api/graphql", {
         method: "POST",
         credentials: "include",
-        signal: task.abort.signal,
+        signal: task?.abort?.signal,
         headers: {
           ...S.headers,
           "content-type": "application/x-www-form-urlencoded",
@@ -133,31 +265,30 @@
         body: p.toString(),
       });
     } catch (netErr) {
-      if (netErr.name === "AbortError" || task.stopped) {
+      if (netErr.name === "AbortError" || task?.stopped) {
         throw Object.assign(new Error("Stopped."), { stop: true });
       }
-      console.error("[InstaCleaner] Erreur réseau :", netErr);
+      console.error("[InstaCleaner] Network error:", netErr);
       return null;
     }
 
-    check(task);
+    if (task) check(task);
 
     if (res.status === 429) {
       const elapsedSec = ((performance.now() - startTs) / 1000).toFixed(2);
       const rps = (totalHttpReqs / Math.max(0.05, elapsedSec)).toFixed(1);
-      const err = new Error(`HTTP 429 atteint après ${removed} suppressions (${totalHttpReqs} req) en ${elapsedSec}s (${rps} req/s)`);
+      const err = new Error(`HTTP 429 after ${removed} deletions (${totalHttpReqs} requests) in ${elapsedSec}s (${rps} req/s)`);
       err.is429 = true;
       throw err;
     }
 
     const text = await res.text();
-    check(task);
+    if (task) check(task);
 
     let json = null;
     try { json = JSON.parse(text.replace(/^for \(;;\);/, "").split("\n")[0]); } catch {}
 
     if (!res.ok || !json) {
-      console.error(`[InstaCleaner] HTTP ${res.status} (${name})`, text.slice(0, 300));
       return null;
     }
 
@@ -166,22 +297,26 @@
       if (/rate|limit|too many|temporar/i.test(JSON.stringify(json.errors))) {
         const elapsedSec = ((performance.now() - startTs) / 1000).toFixed(2);
         const rps = (totalHttpReqs / Math.max(0.05, elapsedSec)).toFixed(1);
-        const err = new Error(`Rate Limit GraphQL (${msg}) après ${removed} suppressions (${totalHttpReqs} req) en ${elapsedSec}s (${rps} req/s)`);
+        const err = new Error(`GraphQL rate limit (${msg}) after ${removed} deletions (${totalHttpReqs} requests) in ${elapsedSec}s (${rps} req/s)`);
         err.is429 = true;
         throw err;
       }
-      console.error(`[InstaCleaner] GraphQL Error (${name}):`, json.errors);
-      return null;
+      return json;
     }
     return json;
   }
 
   function parsePage(json) {
-    const m = json?.data?.fetch__SlideThread?.as_ig_direct_thread?.slide_messages;
+    const threadObj = json?.data?.fetch__SlideThread?.as_ig_direct_thread;
+    const m = threadObj?.slide_messages;
     if (!m) return null;
     return {
+      title: threadObj?.thread_title || threadObj?.title || "",
+      threadId: threadObj?.thread_id || threadObj?.id || "",
+      edges: m.edges || [],
       nodes: (m.edges || []).map(e => e.node).filter(Boolean),
       next: m.page_info?.has_next_page ? m.page_info.end_cursor : null,
+      prev: m.page_info?.has_previous_page ? m.page_info.start_cursor : null,
     };
   }
 
@@ -192,35 +327,53 @@
     __relay_internal__pv__IGDStoryReplyGroupingEnabledrelayprovider: false,
   });
 
+  function formatMsgDate(ts) {
+    if (!ts) return "";
+    const ms = Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000;
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const d = new Date(ms);
+    return d.toLocaleDateString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric" }) + " " +
+           d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  }
+
   async function scanAll(task, fbid, silent = false) {
-    const mine = [];
-    const seen = new Set();
+    const rawMine = [];
+    const seenMine = new Set();
+    const seenAll = new Set();
     const others = new Set();
     let me = "";
+    let threadTitle = "";
     let cursor = null;
     let first = 100;
+    let validThread = false;
 
     while (true) {
       check(task);
+      const pageCursor = cursor;
       let page = null;
       try {
         const raw = await gql(task, "IGDMessageListOffMsysQuery", DOC_LIST, listVars(fbid, cursor, first));
         page = parsePage(raw);
       } catch (e) {
         if (e.stop || e.is429) throw e;
-        console.error("[InstaCleaner] Erreur scan :", e);
       }
       check(task);
       if (!page && first > 20) {
         first = first === 100 ? 50 : 20;
         continue;
       }
-      if (!page) {
-        console.error("[InstaCleaner] Impossible de lire la page de conversation.");
-        break;
+      if (!page) break;
+
+      validThread = true;
+      if (page.title && !threadTitle) threadTitle = page.title;
+      if (page.threadId && /^\d{10,}$/.test(String(page.threadId))) {
+        S.pageThreadIds[current] = String(page.threadId);
       }
 
       for (const n of page.nodes) {
+        if (!n.tombstone_reason && n.message_id) {
+          seenAll.add(n.message_id);
+        }
         const author = String(n.sender?.igid || "");
         const username = n.sender?.user_dict?.username;
         if (author !== ME) {
@@ -228,32 +381,41 @@
           continue;
         }
         if (username) me = username;
-        if (n.tombstone_reason || seen.has(n.message_id)) continue;
-        seen.add(n.message_id);
-        mine.push({ id: n.message_id, text: n.text_body || `[${n.content_type}]` });
+        if (n.tombstone_reason || seenMine.has(n.message_id)) continue;
+        seenMine.add(n.message_id);
+        const ts = n.timestamp_ms || n.created_at || n.timestamp || null;
+        rawMine.push({
+          id: n.message_id,
+          text: n.text_body || `[${n.content_type || "media"}]`,
+          ts: ts ? Number(ts) : null,
+          dateStr: formatMsgDate(ts),
+          pageCursor,
+        });
       }
 
-      found = mine.length;
+      found = rawMine.length;
+      scannedTotal = seenAll.size;
       if (!silent) {
-        set("scanning", String(found), "messages found so far");
+        set("scanning", String(found), "messages found so far", `/ ${scannedTotal}`);
       }
 
       if (!page.next) break;
       cursor = page.next;
     }
 
-    return { mine, others: [...others], me };
+    const mine = rawMine.reverse().map((item, idx) => ({ ...item, index: idx }));
+    return { valid: validThread, fbid, mine, totalScanned: seenAll.size, others: [...others], me, title: threadTitle };
   }
 
-  /* ---------- Automatic learning through the page UI ---------- */
+  /* ---------- Helpers ---------- */
 
-  async function waitUntil(task, read, timeout = 6500) {
+  async function waitUntil(task, read, timeout = 3500) {
     const end = performance.now() + timeout;
     do {
       check(task);
       const result = read();
       if (result) return result;
-      await sleep(40);
+      await sleep(30);
     } while (performance.now() < end);
   }
 
@@ -269,13 +431,6 @@
     return result;
   }
 
-  function paneFor(button) {
-    let pane = button?.parentElement;
-    while (pane && !/^(auto|scroll|overlay)$/.test(getComputedStyle(pane).overflowY)) pane = pane.parentElement;
-    if (!pane || pane === document.body || pane === document.documentElement) return null;
-    return pane;
-  }
-
   function action(zone, labels) {
     const matches = [...zone.querySelectorAll(CONTROL)].filter(el =>
       visible(el) && labels.includes(norm(el.innerText || el.getAttribute("aria-label"))));
@@ -283,63 +438,106 @@
     return controls[0];
   }
 
-  function confirmation() {
+  function confirmationBox() {
     for (const heading of document.querySelectorAll('h1,h2,h3,[role="heading"],span,div')) {
       if (heading.childElementCount > 2 ||
           !CONFIRM_TITLES.includes(norm(heading.textContent)) || !visible(heading)) continue;
       for (let box = heading.parentElement; box && box !== document.body; box = box.parentElement) {
-        if (action(box, CANCEL)) return action(box, REMOVE);
+        const cancelBtn = action(box, CANCEL);
+        if (cancelBtn) return { box, removeBtn: action(box, REMOVE), cancelBtn };
       }
     }
+    return null;
   }
 
-  async function autoFbid(task) {
-    const any = await waitUntil(task, () => menus().keys().next().value, 3000);
-    const pane = any && paneFor(any);
-    if (!pane) return null;
-    for (let i = 0; i < 14 && !S.threads[current]; i++) {
-      pane.scrollBy({ top: -Math.max(200, Math.floor(pane.clientHeight * 0.9)), behavior: "instant" });
-      await sleep(200);
-      check(task);
+  function extractMessageIdFromDom(el) {
+    let cur = el;
+    for (let depth = 0; cur && depth < 14; depth++, cur = cur.parentElement) {
+      const fk = Object.keys(cur).find(k => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
+      if (!fk) continue;
+      let fiber = cur[fk];
+      for (let fDepth = 0; fiber && fDepth < 20; fDepth++, fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        if (!props || typeof props !== "object") continue;
+        const candidates = [
+          props.messageId,
+          props.message_id,
+          props.mid,
+          props.id,
+          props.itemKey,
+          props.message?.message_id,
+          props.message?.id,
+          props.message?.mid,
+          props.item?.message_id,
+          props.item?.id,
+          props.node?.message_id,
+        ];
+        for (const c of candidates) {
+          if (typeof c === "string" && c.length > 8) return c;
+        }
+      }
     }
-    return S.threads[current] || null;
+    return null;
   }
 
-  async function learnLongId(task, username) {
+  async function resolveLongIdVerified(task, username, targetQueue) {
+    if (S.longIds[current]) return "__NO_MSG_REMOVED__";
+
+    const firstTarget = targetQueue[0];
+    if (!firstTarget) return null;
+
+    const fiberIds = harvestThreadCandidatesFromFiber();
+    const idCandidates = [...new Set([
+      S.pageThreadIds[current],
+      S.threads[current],
+      current,
+      ...fiberIds,
+    ].filter(id => id && /^\d{10,}$/.test(id) && id !== ME))];
+
+    for (const candId of idCandidates) {
+      const testRes = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
+        message_id: firstTarget.id,
+        send_data: { thread_id: candId },
+      });
+      if (testRes?.data?.direct_unsend_message === true) {
+        S.longIds[current] = candId;
+        return firstTarget.id;
+      }
+    }
+
     const wanted = norm(username);
-    const own = () => [...menus()].filter(([b, a]) => a === wanted && visible(b)).map(([b]) => b);
-    let button = await waitUntil(task, () => own().at(-1), 2500);
-    if (!button) {
-      const any = menus().keys().next().value;
-      const pane = any && paneFor(any);
-      for (let i = 0; pane && i < 40 && !button; i++) {
-        pane.scrollBy({ top: -Math.max(200, Math.floor(pane.clientHeight * 0.9)), behavior: "instant" });
-        await sleep(200);
-        button = own().at(-1);
+    const targetIds = new Set(targetQueue.map(m => m.id));
+    const own = () => [...menus()].filter(([b, a]) => (!wanted || a === wanted) && visible(b)).map(([b]) => b);
+
+    const inRangeBtn = own().find(btn => {
+      const mid = extractMessageIdFromDom(btn);
+      return mid && targetIds.has(mid);
+    });
+    if (!inRangeBtn) return null;
+
+    const domMsgId = extractMessageIdFromDom(inRangeBtn);
+    const cloak = document.createElement("style");
+    cloak.textContent = `[role="dialog"],[role="menu"]{opacity:0!important;pointer-events:auto!important;transition:none!important}`;
+    document.head.append(cloak);
+
+    try {
+      inRangeBtn.click();
+      const remove = await waitUntil(task, () => action(document, REMOVE), 2000);
+      if (!remove) return null;
+      remove.click();
+
+      const modal = await waitUntil(task, confirmationBox, 2000);
+      if (!modal || !modal.removeBtn) return null;
+
+      modal.removeBtn.click();
+      if (await waitUntil(task, () => S.longIds[current], 4000)) {
+        return domMsgId;
       }
+    } finally {
+      cloak.remove();
     }
-    if (!button) {
-      console.error("[InstaCleaner] Impossible de trouver un de tes messages à l'écran pour capturer le thread_id.");
-      return false;
-    }
-    button.click();
-    const remove = await waitUntil(task, () => action(document, REMOVE));
-    if (!remove) {
-      console.error("[InstaCleaner] Bouton Retirer introuvable.");
-      return false;
-    }
-    remove.click();
-    const submit = await waitUntil(task, confirmation);
-    if (!submit) {
-      console.error("[InstaCleaner] Fenêtre de confirmation introuvable.");
-      return false;
-    }
-    submit.click();
-    if (!await waitUntil(task, () => S.longIds[current], 6000)) {
-      console.error("[InstaCleaner] Échec de capture du thread_id.");
-      return false;
-    }
-    return true;
+
+    return null;
   }
 
   /* ---------- UI ---------- */
@@ -354,15 +552,15 @@
     <style>
       *{box-sizing:border-box;margin:0}
       [hidden]{display:none!important}
-      section{font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;color:#eef2f6;
+      section{position:relative;font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;color:#eef2f6;
         background:#0f1318;border:1px solid #2a323c;border-radius:20px;box-shadow:0 20px 60px #000a;
-        width:300px;overflow:hidden;--accent:#7ee0b9}
+        width:324px;overflow:visible;--accent:#7ee0b9}
       header{display:flex;align-items:center;gap:6px;padding:12px 12px 12px 16px;cursor:grab;
         user-select:none;touch-action:none}
       header:active{cursor:grabbing}
       .dot{flex:none;width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent)}
       strong{flex:none;font-size:13px;font-weight:650;letter-spacing:.3px;margin-left:2px}
-      #who{margin-left:auto;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+      #who{margin-left:auto;max-width:115px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
         font-size:12px;color:#8f9baa;background:#181e26;border-radius:99px;padding:3px 9px}
       .hdr-btns{display:flex;align-items:center;gap:2px;margin-left:auto}
       #who:not([hidden]) + .hdr-btns{margin-left:4px}
@@ -378,14 +576,87 @@
       section.minimized .chev{transform:rotate(180deg)}
       section.minimized main{display:none}
       main{padding:6px 18px 18px}
-      .row{display:flex;align-items:center;gap:12px;min-height:50px}
+      .row{display:flex;align-items:center;gap:12px;min-height:46px}
       .spinner{flex:none;width:22px;height:22px;border-radius:50%;border:3px solid #2b3a44;
         border-top-color:var(--accent);animation:spin .8s linear infinite}
       @keyframes spin{to{transform:rotate(360deg)}}
-      #big{font:700 38px/1.1 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--accent);
+      .big-wrap{display:flex;align-items:baseline;gap:6px;min-width:0}
+      #big{font:700 36px/1.1 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--accent);
         overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-      #sub{margin-top:4px;color:#93a0af;overflow-wrap:anywhere}
-      .actions{display:flex;gap:8px;margin-top:18px}
+      #big-extra{font:600 15px/1.1 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:#6c7a89;
+        white-space:nowrap;flex:none}
+      #sub{margin-top:4px;color:#93a0af;font-size:13px;overflow-wrap:anywhere}
+
+      /* Range selection */
+      .mode-tabs{display:flex;gap:4px;padding:4px;margin-top:14px;background:#1a2028;border-radius:12px}
+      .mode-tabs button{flex:1;padding:8px 0;font-size:12px;font-weight:600;border-radius:9px;color:#aab5c2}
+      .mode-tabs button:hover{color:#fff;background:#232c36}
+      .mode-tabs .active,.mode-tabs .active:hover{background:#203c35;color:var(--accent);box-shadow:inset 0 0 0 1px #36594e}
+      .range-box{margin-top:12px;font-size:12px}
+      .endpoint{position:relative;padding-left:19px}
+      .endpoint:first-child{padding-bottom:10px}
+      .endpoint:first-child::before{content:"";position:absolute;left:4px;top:14px;bottom:-13px;width:1px;background:#3c6559}
+      .endpoint::after{content:"";position:absolute;left:0;top:9px;width:5px;height:5px;border:2px solid var(--accent);border-radius:50%;background:#0f1318}
+      .endpoint:nth-child(2)::after{background:var(--accent)}
+      .endpoint-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}
+      .endpoint-head label{font-size:13px;font-weight:600}
+      .pick-btn{display:flex;align-items:center;gap:5px;color:var(--accent);font-size:11.5px;font-weight:550;padding:5px 7px;border-radius:7px}
+      .pick-btn:hover{background:#1b332f}
+      .pick-btn.picking{color:#0f1318;background:var(--accent)}
+
+      /* Custom themed dropdown trigger */
+      .message-field{position:relative;display:block;width:100%;border:1px solid #303b48;border-radius:10px;
+        background:#1a2028;padding:8px 32px 9px 11px;text-align:left;transition:border-color .15s,box-shadow .15s,background .15s}
+      .message-field:hover{border-color:#5a6c7f;background:#1e252f}
+      .message-field.open,.endpoint:has(.picking) .message-field{border-color:var(--accent);box-shadow:0 0 0 2px #7ee0b91a}
+      .message-field::after{content:"";position:absolute;right:14px;top:43%;width:6px;height:6px;
+        border:solid #aab5c2;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);pointer-events:none;transition:transform .18s ease,border-color .15s}
+      .message-field.open::after{transform:rotate(-135deg);top:48%;border-color:var(--accent)}
+      .meta,.preview{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .meta{font-size:11px;color:#aab5c2;font-variant-numeric:tabular-nums}
+      .preview{font-size:13px;margin-top:2px;text-align:left;min-height:18px;color:#eef2f6}
+      .preview.empty{color:#6f7d8d;font-style:italic}
+
+      /* Custom themed dropdown popover */
+      #custom-dropdown{position:fixed;z-index:2147483647;background:#131820;border:1px solid #303b48;
+        border-radius:14px;box-shadow:0 18px 48px rgba(0,0,0,.78),0 0 0 1px rgba(126,224,185,.08);
+        display:flex;flex-direction:column;overflow:hidden;animation:ddPop .12s ease-out}
+      @keyframes ddPop{from{opacity:0;transform:translateY(4px) scale(.985)}to{opacity:1;transform:none}}
+      .dd-search-wrap{padding:8px;border-bottom:1px solid #222a34;background:#0f1318}
+      #dd-search{width:100%;background:#1a2028;border:1px solid #2c3643;border-radius:8px;padding:7px 10px;
+        color:#eef2f6;font:12.5px system-ui,sans-serif;outline:none;transition:border-color .15s}
+      #dd-search::placeholder{color:#6c7a89}
+      #dd-search:focus{border-color:var(--accent)}
+      #dd-list{overflow-y:auto;max-height:240px;padding:5px;scrollbar-width:thin;scrollbar-color:#34404e transparent}
+      #dd-list::-webkit-scrollbar{width:6px}
+      #dd-list::-webkit-scrollbar-track{background:transparent}
+      #dd-list::-webkit-scrollbar-thumb{background:#34404e;border-radius:99px}
+      #dd-list::-webkit-scrollbar-thumb:hover{background:#485769}
+      .dd-row{display:flex;align-items:stretch;gap:4px;border-radius:9px;transition:background .1s}
+      .dd-row:hover{background:#1d2530}
+      .dd-row.selected{background:#1b352f;box-shadow:inset 0 0 0 1px #36594e}
+      .dd-item{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:2px;
+        padding:7px 6px 7px 10px;border-radius:9px;text-align:left;color:#dce4ed}
+      .dd-item.clear-item{width:100%;flex-direction:row;align-items:center;justify-content:space-between;color:#8f9baa;font-size:12px;padding:7px 10px}
+      .dd-item.clear-item:hover{background:#1d2530}
+      .dd-item.clear-item.selected{background:#1b352f;box-shadow:inset 0 0 0 1px #36594e}
+      .dd-item-top{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#8f9baa;font-variant-numeric:tabular-nums}
+      .dd-row.selected .dd-item-top{color:var(--accent)}
+      .dd-item-idx{font-weight:650;color:var(--accent)}
+      .dd-item-text{width:100%;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#eef2f6}
+      .dd-jump{flex:none;width:28px;margin:5px 5px 5px 0;border-radius:7px;display:grid;place-items:center;
+        color:#7f8d9d;transition:background .12s,color .12s}
+      .dd-jump:hover{background:#253538;color:var(--accent)}
+      .dd-jump svg{display:block}
+      .dd-empty{padding:18px 12px;text-align:center;color:#788696;font-size:12px}
+
+      .span-track{height:4px;background:#27313d;border-radius:4px;margin:15px 0 8px;position:relative;overflow:hidden}
+      #span-fill{position:absolute;height:100%;background:var(--accent);border-radius:inherit}
+      #range-info{text-align:center;color:var(--accent);font-variant-numeric:tabular-nums;font-weight:600}
+      #range-info.empty{color:#8f9baa;font-weight:500}
+      #pick-note:not(:empty){margin-top:7px;color:#c5cfda;text-align:center}
+
+      .actions{display:flex;gap:8px;margin-top:14px}
       .actions button{padding:11px 14px;font-weight:600}
       #primary{flex:1.5;color:#0c1f17;background:var(--accent)}
       #primary:hover:not(:disabled){filter:brightness(1.1)}
@@ -398,22 +669,64 @@
       [data-phase="scanning"],[data-phase="cleaning"]{--accent:#6fd3ee}
       [data-phase="idle"] #big{color:#eef2f6;font-size:26px}
     </style>
-    <section id="card" data-phase="idle">
+    <section lang="en" id="card" data-phase="idle">
       <header id="drag">
         <span class="dot"></span><strong>Insta Cleaner</strong>
         <span id="who" hidden></span>
         <div class="hdr-btns">
-          <button id="min" class="icon-btn" aria-label="Minimize" title="Réduire">
+          <button id="min" class="icon-btn" aria-label="Minimize" title="Minimize">
             <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </button>
-          <button id="close" class="icon-btn" aria-label="Close" title="Fermer et nettoyer">
+          <button id="close" class="icon-btn" aria-label="Close" title="Close and clean up">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
           </button>
         </div>
       </header>
       <main>
-        <div class="row"><div class="spinner" id="spinner" hidden></div><div id="big"></div></div>
+        <div class="row">
+          <div class="spinner" id="spinner" hidden></div>
+          <div class="big-wrap"><div id="big"></div><span id="big-extra" hidden></span></div>
+        </div>
         <div id="sub"></div>
+
+        <div id="mode-tabs" class="mode-tabs" role="group" aria-label="Messages to delete" hidden>
+          <button id="tab-all" class="active" type="button">All messages</button>
+          <button id="tab-range" type="button">Custom range</button>
+        </div>
+
+        <div id="range-box" class="range-box" hidden>
+          <div class="endpoint">
+            <div class="endpoint-head">
+              <label for="btn-start">From</label>
+              <button id="pick-start" class="pick-btn" type="button" aria-label="Pick start message in chat"><svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="7.5"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>Pick in chat</button>
+            </div>
+            <button id="btn-start" type="button" class="message-field" aria-haspopup="listbox" aria-expanded="false">
+              <span class="meta" id="meta-start"></span>
+              <span class="preview empty" dir="auto" id="preview-start"></span>
+            </button>
+          </div>
+          <div class="endpoint">
+            <div class="endpoint-head">
+              <label for="btn-end">To</label>
+              <button id="pick-end" class="pick-btn" type="button" aria-label="Pick end message in chat"><svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="7.5"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>Pick in chat</button>
+            </div>
+            <button id="btn-end" type="button" class="message-field" aria-haspopup="listbox" aria-expanded="false">
+              <span class="meta" id="meta-end"></span>
+              <span class="preview empty" dir="auto" id="preview-end"></span>
+            </button>
+          </div>
+          <div class="span-track" aria-hidden="true"><div id="span-fill"></div></div>
+          <div id="range-info" aria-live="polite"></div>
+          <div id="pick-note" role="status"></div>
+        </div>
+
+        <div id="custom-dropdown" role="listbox" hidden>
+          <div class="dd-search-wrap">
+            <input id="dd-search" type="text" placeholder="Search by #, text or date…" autocomplete="off" spellcheck="false" />
+          </div>
+          <div id="dd-list"></div>
+        </div>
+
         <div class="actions">
           <button id="primary"></button><button id="secondary" hidden></button>
         </div>
@@ -428,24 +741,1026 @@
   let lastRun = "scan";
   let phase = "idle";
   let vBig = "";
+  let vBigExtra = "";
   let vSub = "";
   let found = null;
+  let scannedTotal = 0;
   let removed = 0;
   let failed = 0;
   let total = 0;
   let startTs = 0;
   let endTs = 0;
   let scanned = null;
-  let remainingIds = null; // Liste des IDs restants en cas de Stop/Resume
+  let remainingIds = null;
   let destroyed = false;
 
-  function set(nextPhase, big, sub) {
+  let cleanMode = "all";
+  let rangeStartIdx = -1;
+  let rangeEndIdx = -1;
+  let openDropdownSide = null;
+  let pickingTarget = null;
+  let hoveredDomEl = null;
+  let pickerStyleEl = null;
+  let highlightBoxEl = null;
+  let jumpToken = 0;
+  let jumpOverlayEl = null;
+  let jumpFrame = 0;
+
+  function removeJumpOverlay() {
+    if (jumpFrame) cancelAnimationFrame(jumpFrame);
+    jumpFrame = 0;
+    jumpOverlayEl?.remove();
+    jumpOverlayEl = null;
+  }
+
+  function showJumpOverlay(pane, msgIndex) {
+    removeJumpOverlay();
+    const cover = document.createElement("div");
+    cover.style.cssText = "position:fixed;z-index:2147483645;background:#0f1318;display:grid;place-items:center;overflow:hidden;overscroll-behavior:contain;touch-action:none;cursor:default";
+    cover.setAttribute("role", "status");
+    const status = document.createElement("div");
+    status.style.cssText = "display:flex;align-items:center;gap:12px;padding:12px 18px;border-radius:20px;background:#1a2028;color:#eef2f6;font:600 14px/1.4 system-ui,sans-serif;cursor:default";
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.cssText = "display:block;width:22px;height:22px;flex:none";
+    const track = document.createElementNS(svgNS, "circle");
+    track.setAttribute("cx", "12");
+    track.setAttribute("cy", "12");
+    track.setAttribute("r", "9");
+    track.setAttribute("fill", "none");
+    track.setAttribute("stroke", "#354751");
+    track.setAttribute("stroke-width", "2.5");
+    const arc = track.cloneNode(false);
+    arc.setAttribute("stroke", "#7ee0b9");
+    arc.setAttribute("stroke-linecap", "round");
+    arc.setAttribute("stroke-dasharray", "16 41");
+    svg.append(track, arc);
+    status.append(svg, document.createTextNode("Jumping to message #" + (msgIndex + 1) + "…"));
+    const hint = document.createElement("small");
+    hint.style.cssText = "color:#acb9c9;font:12px system-ui";
+    hint.textContent = "Esc to cancel";
+    status.append(hint);
+    cover.append(status);
+    const followPane = (time = performance.now()) => {
+      if (jumpOverlayEl !== cover) return;
+      if (!pane.isConnected) return removeJumpOverlay();
+      arc.setAttribute("transform", "rotate(" + ((time % 800) * 0.45) + " 12 12)");
+      const r = pane.getBoundingClientRect();
+      Object.assign(cover.style, {
+        left: Math.floor(r.left) + "px", top: Math.floor(r.top) + "px",
+        width: Math.ceil(r.right) - Math.floor(r.left) + "px",
+        height: Math.ceil(r.bottom) - Math.floor(r.top) + "px",
+      });
+      jumpFrame = requestAnimationFrame(followPane);
+    };
+    document.body.append(cover);
+    jumpOverlayEl = cover;
+    followPane();
+    return hint;
+  }
+
+  function set(nextPhase, big, sub, bigExtra = "") {
     if (destroyed) return;
+    if (nextPhase !== "ready") {
+      if (pickingTarget) stopDomPicker();
+      if (openDropdownSide) closeDropdown();
+    }
     phase = nextPhase;
     vBig = big;
+    vBigExtra = bigExtra;
     vSub = sub;
     render();
   }
+
+  function getSelectedMessages() {
+    const list = scanned?.result?.mine || [];
+    if (!list.length) return [];
+    if (cleanMode === "all") return [...list];
+    if (rangeStartIdx < 0 || rangeEndIdx < 0) return [];
+    const minIdx = Math.max(0, Math.min(rangeStartIdx, rangeEndIdx));
+    const maxIdx = Math.min(list.length - 1, Math.max(rangeStartIdx, rangeEndIdx));
+    return list.slice(minIdx, maxIdx + 1);
+  }
+
+  /* ---------- Jump within the active conversation ---------- */
+
+  function jumpPane() {
+    const groups = new Set();
+    for (const [button] of menus()) {
+      const group = button.closest('[role="group"][tabindex="-1"],[role="row"]');
+      if (group) groups.add(group);
+    }
+    const anchors = groups.size ? groups : document.querySelectorAll('[role="article"][aria-roledescription="message"]');
+    const scores = new Map();
+    let fallback;
+    for (const anchor of anchors) {
+      if (!visible(anchor)) continue;
+      for (let p = anchor.parentElement; p && p !== document.body; p = p.parentElement) {
+        if (!/^(auto|scroll|overlay)$/.test(getComputedStyle(p).overflowY) || !p.clientHeight) continue;
+        fallback ||= p;
+        if (p.scrollHeight <= p.clientHeight + 1) continue;
+        scores.set(p, (scores.get(p) || 0) + 1);
+        break;
+      }
+    }
+    return [...scores].sort((a, b) => b[1] - a[1])[0]?.[0] || fallback;
+  }
+
+  const jumpScans = new WeakMap();
+
+  function jumpIndex(list) {
+    if (jumpScans.has(list)) return jumpScans.get(list);
+    const ids = new Map(), texts = new Map();
+    for (const m of list) {
+      ids.set(String(m.id), m);
+      const text = norm(m.text);
+      if (text && !text.startsWith("[")) texts.set(text, texts.has(text) ? null : m);
+    }
+    const index = { list, ids, texts, positions: new Map(), last: null };
+    jumpScans.set(list, index);
+    return index;
+  }
+
+  function jumpMessage(row, index, me) {
+    const group = row.closest('[role="group"][tabindex="-1"],[role="row"]') || row;
+    let own = false;
+    for (const control of group.querySelectorAll("[aria-label]")) {
+      const label = norm(control.getAttribute("aria-label"));
+      const prefix = PREFIXES.find(p => label.startsWith(p));
+      if (!prefix) continue;
+      if (!me || label.slice(prefix.length).trim() !== me) return null;
+      own = true;
+    }
+
+    const probes = new Set([row, group, row.firstElementChild,
+      ...row.querySelectorAll('[data-message-id],[data-message_id],[dir="auto"],[role="presentation"]')]);
+    for (const el of probes) {
+      if (!el) continue;
+      const attr = el.getAttribute("data-message-id") || el.getAttribute("data-message_id");
+      if (attr && index.ids.has(attr)) return index.ids.get(attr);
+      const key = Object.keys(el).find(k => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
+      let fiber = key && el[key];
+      for (let i = 0; fiber && i < 22; i++, fiber = fiber.return) {
+        const p = fiber.memoizedProps;
+        if (!p) continue;
+        for (const id of [p.message_id, p.messageId, p.mid, p.message?.message_id,
+          p.message?.messageId, p.item?.messageId, p.node?.messageId, p.message?.item_id,
+          p.message?.itemId, p.data?.message_id, p.message?.message?.message_id,
+          p.message?.id, p.message?.mid, p.item?.message_id, p.node?.message_id,
+          p.item?.id, p.itemKey, p.id]) {
+          if (id != null && index.ids.has(String(id))) return index.ids.get(String(id));
+        }
+        if (fiber.stateNode === group) break;
+      }
+    }
+    if (!own) return null;
+    const plain = index.texts.get(norm(row.innerText || row.textContent));
+    if (plain) return plain;
+    const bodies = row.querySelectorAll('[role="presentation"]');
+    if (bodies.length !== 1) return null;
+    const body = bodies[0];
+    const full = index.texts.get(norm(body.innerText || body.textContent));
+    if (full) return full;
+    const parts = body.querySelectorAll('div[dir="auto"]');
+    return parts.length === 1 ? index.texts.get(norm(parts[0].innerText || parts[0].textContent)) || null : null;
+  }
+
+  function jumpRows(pane, index, me) {
+    let rows = pane.querySelectorAll('[role="article"]');
+    if (!rows.length) rows = pane.querySelectorAll('[role="gridcell"]');
+    if (!rows.length) rows = pane.querySelectorAll('[role="row"]');
+    const hits = [];
+    const ownRows = [];
+    for (const row of rows) {
+      if (row.getClientRects().length === 0) continue;
+      const m = jumpMessage(row, index, me);
+      if (m) {
+        const hit = { row, m };
+        hits.push(hit);
+        ownRows.push(hit);
+      } else if (me) {
+        const group = row.closest('[role="group"][tabindex="-1"],[role="row"]') || row;
+        const controls = [...group.querySelectorAll("[aria-label]")];
+        if (controls.some(el => {
+          const label = norm(el.getAttribute("aria-label"));
+          return PREFIXES.some(prefix => label === prefix + me);
+        })) ownRows.push({ row, m: null });
+      }
+    }
+
+    let left = -1;
+    for (let right = 0; right < ownRows.length; right++) {
+      if (!ownRows[right].m) continue;
+      if (left >= 0 && right > left + 1) {
+        const first = ownRows[left].m.index;
+        const delta = ownRows[right].m.index - first;
+        if (Math.abs(delta) === right - left) {
+          const matched = [];
+          for (let k = left + 1; k < right; k++) {
+            const row = ownRows[k].row;
+            const m = index.list[first + Math.sign(delta) * (k - left)];
+            const text = norm(row.innerText || row.textContent);
+            if (!text || text.startsWith("[") || text !== norm(m?.text)) break;
+            matched.push({ row, m });
+          }
+          if (matched.length === right - left - 1) hits.push(...matched);
+        }
+      }
+      left = right;
+    }
+    return hits;
+  }
+
+  function jumpGeometry(pane, bubble) {
+    const box = pane.getBoundingClientRect();
+    const rect = bubble.getBoundingClientRect();
+    const top = Math.max(0, box.top);
+    const bottom = Math.min(globalThis.innerHeight || Infinity, box.top + pane.clientHeight);
+    const offset = rect.top + rect.height / 2 - (top + bottom) / 2;
+    const overlap = Math.min(bottom, rect.bottom) - Math.max(top, rect.top);
+    const shown = bottom > top && rect.height > 0 && overlap >= Math.min(rect.height, bottom - top) * 0.9;
+    const max = Math.max(0, pane.scrollHeight - pane.clientHeight);
+    const reversed = getComputedStyle(pane).flexDirection === "column-reverse";
+    const position = pane.scrollTop + (reversed ? max : 0);
+    const clamped = Math.max(0, Math.min(max, position + offset));
+    return { offset, shown, aligned: shown && (Math.abs(offset) < 4 || Math.abs(clamped - position) < 3) };
+  }
+
+  function centerJump(pane, bubble) {
+    const { offset, aligned } = jumpGeometry(pane, bubble);
+    if (!aligned) pane.scrollBy({ top: offset, behavior: "instant" });
+  }
+
+  function flashBubble(el) {
+    if (!el || !document.contains(el)) return;
+
+    const rect = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const badge = document.createElement("div");
+    badge.style.cssText = [
+      "position:fixed",
+      "pointer-events:none",
+      "z-index:2147483646",
+      "box-sizing:border-box",
+      "border:2px solid #7ee0b9",
+      "background:rgba(126,224,185,0.16)",
+      "box-shadow:0 0 20px rgba(126,224,185,0.35)",
+      "transition:opacity .35s ease",
+      `left:${rect.left - 4}px`,
+      `top:${rect.top - 4}px`,
+      `width:${rect.width + 8}px`,
+      `height:${rect.height + 8}px`,
+      `border-radius:${(parseFloat(cs.borderTopLeftRadius) || 14) + 4}px`,
+    ].join(";");
+    document.body.append(badge);
+
+    let rafId;
+    const syncRect = () => {
+      if (!document.contains(el) || !document.contains(badge)) return;
+      const r = el.getBoundingClientRect();
+      badge.style.left = `${r.left - 4}px`;
+      badge.style.top = `${r.top - 4}px`;
+      badge.style.width = `${r.width + 8}px`;
+      badge.style.height = `${r.height + 8}px`;
+      rafId = requestAnimationFrame(syncRect);
+    };
+    rafId = requestAnimationFrame(syncRect);
+
+    setTimeout(() => { badge.style.opacity = "0"; }, 1350);
+    setTimeout(() => {
+      cancelAnimationFrame(rafId);
+      badge.remove();
+    }, 1750);
+  }
+
+  async function buildMergedJumpPayload(fbid, pageCursor) {
+    const p1 = await gql(null, "IGDMessageListOffMsysQuery", DOC_LIST, listVars(fbid, pageCursor, 50));
+    const parsed1 = parsePage(p1);
+    if (!parsed1 || !parsed1.edges.length) return null;
+
+    let mergedEdges = [...parsed1.edges];
+    let endCursor = parsed1.next;
+    let hasNext = Boolean(parsed1.next);
+
+    if (parsed1.next) {
+      try {
+        const p2 = await gql(null, "IGDMessageListOffMsysQuery", DOC_LIST, listVars(fbid, parsed1.next, 30));
+        const parsed2 = parsePage(p2);
+        if (parsed2?.edges?.length) {
+          const seen = new Set(mergedEdges.map(e => e.node?.message_id).filter(Boolean));
+          for (const e of parsed2.edges) {
+            if (!seen.has(e.node?.message_id)) mergedEdges.push(e);
+          }
+          endCursor = parsed2.next;
+          hasNext = Boolean(parsed2.next);
+        }
+      } catch {}
+    }
+
+    const threadObj = p1.data.fetch__SlideThread.as_ig_direct_thread;
+    threadObj.slide_messages.edges = mergedEdges;
+    threadObj.slide_messages.page_info = {
+      ...threadObj.slide_messages.page_info,
+      start_cursor: mergedEdges[0]?.cursor || threadObj.slide_messages.page_info.start_cursor,
+      end_cursor: endCursor || mergedEdges[mergedEdges.length - 1]?.cursor || null,
+      has_next_page: hasNext,
+      has_previous_page: pageCursor !== null,
+    };
+    return JSON.stringify(p1);
+  }
+
+  async function jumpToMessage(msg) {
+    const token = ++jumpToken;
+    const chat = thread();
+    closeDropdown();
+    removeJumpOverlay();
+    S.jumpHijack = null;
+
+    const note = $("#pick-note");
+    if (!chat || scanned?.thread !== chat || !scanned.result) return;
+    const pane = jumpPane();
+    if (!pane) {
+      note.textContent = "Couldn’t locate the conversation. Open the chat and try again.";
+      return;
+    }
+
+    const index = jumpIndex(scanned.result.mine);
+    const me = norm(scanned.result.me);
+    const active = () => !destroyed && token === jumpToken && thread() === chat &&
+      phase === "ready" && pane.isConnected;
+    const origin = pane.scrollTop;
+    const height = pane.scrollHeight;
+    const reverse = getComputedStyle(pane).flexDirection === "column-reverse";
+    const read = () => jumpRows(pane, index, me);
+    const top = () => pane.getBoundingClientRect().top;
+    const initial = read();
+    const matches = h => h.m === msg || String(h.m.id) === String(msg.id);
+    const mounted = initial.find(matches);
+    note.textContent = "";
+
+    const anchor = initial.find(({ row }) => {
+      const r = row.getBoundingClientRect();
+      return r.bottom > top() && r.top < top() + pane.clientHeight;
+    });
+    const anchorY = anchor && anchor.row.getBoundingClientRect().top - top();
+    const cache = index.positions;
+    const saved = cache.get(String(msg.id));
+    const previousIndex = index.last;
+    const atTop = (reverse ? pane.scrollHeight - pane.clientHeight + pane.scrollTop : pane.scrollTop) <= 2;
+    let direction = previousIndex != null ? Math.sign(msg.index - previousIndex) || 1 : atTop ? 1 : -1;
+    let stalled = 0, stable = 0, passes = 0;
+    let cancelled = false;
+
+    const cancel = e => {
+      if (e.key !== "Escape" || token !== jumpToken) return;
+      e.preventDefault();
+      cancelled = true;
+    };
+    const remember = hits => {
+      for (const { row, m } of hits) {
+        const rect = row.getBoundingClientRect();
+        cache.set(String(m.id), {
+          y: pane.scrollTop + rect.top + rect.height / 2 - top() - pane.clientHeight / 2,
+          height: pane.scrollHeight, width: pane.clientWidth,
+        });
+      }
+    };
+    const finish = (hit, bubble) => {
+      remember([hit]);
+      index.last = msg.index;
+      note.textContent = "Showing message #" + (msg.index + 1) + ".";
+      flashBubble(bubble);
+    };
+
+    remember(initial);
+    let nearest = null, corrections = 0, lastOffset = Infinity;
+    const idleLimit = 18000;
+    let lastProgress = Date.now();
+    let timedOut = false;
+    let progressHint;
+    let edgeRetry = false;
+    let attemptedCache = false;
+
+    // Arm direct Relay GraphQL injection if target is off-screen and has a pageCursor
+    const fbid = scanned?.result?.fbid || S.threads[current] || current;
+    const canHijack = !mounted && typeof msg.pageCursor !== "undefined" && S.tpl;
+    const hijackState = canHijack ? {
+      consumed: false,
+      getPayload: (() => {
+        const p = buildMergedJumpPayload(fbid, msg.pageCursor);
+        return () => p;
+      })(),
+    } : null;
+    if (hijackState) S.jumpHijack = hijackState;
+
+    try {
+      if (!mounted || !jumpGeometry(pane, mounted.row).shown) progressHint = showJumpOverlay(pane, msg.index);
+      document.addEventListener("keydown", cancel, true);
+
+      if (!mounted && saved && saved.width === pane.clientWidth && saved.height === height) {
+        attemptedCache = true;
+        pane.scrollTo({ top: saved.y, behavior: "instant" });
+        await sleep(80);
+      }
+
+      for (let step = 0; active() && !cancelled; step++) {
+        const hits = step || attemptedCache ? read() : initial;
+        const hit = hits.find(matches);
+        let closest = null;
+        for (const h of hits) {
+          const distance = Math.abs(h.m.index - msg.index);
+          if (!closest || distance < closest.distance) closest = { ...h, distance };
+        }
+        if (closest && (!nearest || closest.distance < nearest.distance)) {
+          nearest = { m: closest.m, distance: closest.distance };
+          lastProgress = Date.now();
+          edgeRetry = false;
+          passes = stalled = 0;
+        } else if (Date.now() - lastProgress >= idleLimit) {
+          timedOut = true;
+          break;
+        }
+
+        if (hit) {
+          const bubble = getExactBubbleElement(hit.row, null, true);
+          const geometry = jumpGeometry(pane, bubble);
+          if (geometry.aligned && Math.abs(geometry.offset - lastOffset) < 3) stable++;
+          else stable = 0;
+          lastOffset = geometry.offset;
+          if (stable >= 4) {
+            finish(hit, bubble);
+            return;
+          }
+          if (!geometry.aligned) {
+            centerJump(pane, bubble);
+            if (++corrections >= 2 && (corrections === 2 || !jumpGeometry(pane, bubble).aligned)) {
+              bubble.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+            }
+            if (corrections >= 10) break;
+          }
+          await sleep(95);
+          continue;
+        }
+
+        stable = 0;
+        remember(hits);
+        if (hits.length) {
+          const before = hits.every(h => h.m.index < msg.index);
+          const after = hits.every(h => h.m.index > msg.index);
+          if (!before && !after) {
+            if (++passes >= 10) break;
+            await sleep(150);
+            continue;
+          }
+          direction = before ? 1 : -1;
+        }
+
+        const previous = pane.scrollTop;
+        const oldHeight = pane.scrollHeight;
+        const stride = Math.max(1, pane.clientHeight * 0.85);
+        const edge = closest?.row.getBoundingClientRect();
+        const distanceToEdge = edge ? (direction < 0 ? top() - edge.top :
+          edge.bottom - top() - pane.clientHeight) : 0;
+
+        if (stalled >= 4) {
+          // Force Instagram's top/bottom sentinel to fire network pagination
+          const targetTop = direction < 0
+            ? (reverse ? -(pane.scrollHeight - pane.clientHeight) : 0)
+            : (reverse ? 0 : pane.scrollHeight);
+          pane.scrollTop = targetTop;
+          pane.dispatchEvent(new Event("scroll", { bubbles: true }));
+          pane.dispatchEvent(new WheelEvent("wheel", { deltaY: direction * 400, bubbles: true }));
+          if (!edgeRetry && stalled >= 8) {
+            edgeRetry = true;
+            pane.scrollBy({ top: -direction * 140, behavior: "instant" });
+            await sleep(90);
+            pane.scrollTop = targetTop;
+            pane.dispatchEvent(new Event("scroll", { bubbles: true }));
+          }
+        } else {
+          pane.scrollBy({ top: direction * Math.max(stride, distanceToEdge), behavior: "instant" });
+          pane.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+
+        await sleep(hijackState?.consumed ? 110 : stalled ? 240 : 80);
+        if (!active()) return;
+        if (Math.abs(pane.scrollTop - previous) < 1 && pane.scrollHeight === oldHeight) {
+          stalled++;
+        } else {
+          stalled = 0;
+        }
+      }
+
+      if (!active()) return;
+      cache.delete(String(msg.id));
+      if (cancelled) {
+        const offset = direction < 0 && !reverse ? pane.scrollHeight - height
+          : direction > 0 && reverse ? height - pane.scrollHeight : 0;
+        pane.scrollTo({ top: origin + offset, behavior: "instant" });
+        await sleep(80);
+        if (!active()) return;
+        const old = anchor && read().find(h => h.m === anchor.m);
+        if (old) pane.scrollBy({ top: old.row.getBoundingClientRect().top - top() - anchorY, behavior: "instant" });
+        note.textContent = "Jump cancelled.";
+        return;
+      }
+
+      const currentHits = read();
+      const near = currentHits.filter(h => !matches(h)).sort((a, b) =>
+        Math.abs(a.m.index - msg.index) - Math.abs(b.m.index - msg.index))[0];
+      if (near && !currentHits.some(matches)) {
+        centerJump(pane, near.row);
+        await sleep(140);
+        if (!active()) return;
+      }
+      removeJumpOverlay();
+      await sleep(180);
+      if (!active()) return;
+      const shown = read().filter(h => jumpGeometry(pane, h.row).shown)
+        .sort((a, b) => Math.abs(a.m.index - msg.index) - Math.abs(b.m.index - msg.index))[0];
+      const reason = corrections ? "Chat position did not settle." :
+        timedOut ? "No closer message for 18 seconds." : nearest ? "No exact match." : "No messages recognized.";
+      note.textContent = `Jump to #${msg.index + 1} failed. ${reason}` +
+        (shown ? ` Visible message: #${shown.m.index + 1}.` : "");
+    } catch (error) {
+      console.warn("[InstaCleaner] Jump failed", error);
+      if (active()) note.textContent = "Jump failed. The chat layout changed.";
+    } finally {
+      S.jumpHijack = null;
+      if (token === jumpToken && !destroyed && chat === thread() && !pane.isConnected) {
+        note.textContent = "Instagram replaced the conversation panel. Try again.";
+      }
+      document.removeEventListener("keydown", cancel, true);
+      if (token === jumpToken) removeJumpOverlay();
+    }
+  }
+
+  /* ---------- Custom Dropdown ---------- */
+
+  function positionDropdown() {
+    if (!openDropdownSide) return;
+    const trigger = $(openDropdownSide === "start" ? "#btn-start" : "#btn-end");
+    const dd = $("#custom-dropdown");
+    const rect = trigger.getBoundingClientRect();
+    const ddWidth = rect.width;
+    const estHeight = 290;
+    const spaceAbove = rect.top - 12;
+    const spaceBelow = innerHeight - rect.bottom - 12;
+
+    dd.style.left = `${rect.left}px`;
+    dd.style.width = `${ddWidth}px`;
+
+    if (spaceAbove >= estHeight || spaceAbove > spaceBelow) {
+      const maxH = Math.max(140, Math.min(290, spaceAbove));
+      $("#dd-list").style.maxHeight = `${maxH - 48}px`;
+      dd.style.top = "auto";
+      dd.style.bottom = `${innerHeight - rect.top + 6}px`;
+    } else {
+      const maxH = Math.max(140, Math.min(290, spaceBelow));
+      $("#dd-list").style.maxHeight = `${maxH - 48}px`;
+      dd.style.bottom = "auto";
+      dd.style.top = `${rect.bottom + 6}px`;
+    }
+  }
+
+  function renderDropdownItems(filterText = "") {
+    const list = scanned?.result?.mine || [];
+    const ddList = $("#dd-list");
+    ddList.innerHTML = "";
+    const selectedIdx = openDropdownSide === "start" ? rangeStartIdx : rangeEndIdx;
+    const q = norm(filterText);
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "dd-item clear-item" + (selectedIdx === -1 ? " selected" : "");
+    clearBtn.innerHTML = `<span>— Clear selection —</span>${selectedIdx === -1 ? '<span style="color:var(--accent)">✓</span>' : ""}`;
+    clearBtn.onclick = () => selectDropdownValue(-1);
+    ddList.append(clearBtn);
+
+    let matchCount = 0;
+    list.forEach((m, idx) => {
+      const idxLabel = `#${idx + 1}`;
+      if (q && !norm(m.text).includes(q) && !idxLabel.includes(q) && !norm(m.dateStr).includes(q)) {
+        return;
+      }
+      matchCount++;
+
+      const row = document.createElement("div");
+      row.className = "dd-row" + (idx === selectedIdx ? " selected" : "");
+
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "dd-item";
+
+      const top = document.createElement("div");
+      top.className = "dd-item-top";
+      const idxSpan = document.createElement("span");
+      idxSpan.className = "dd-item-idx";
+      idxSpan.textContent = idxLabel;
+      const dateSpan = document.createElement("span");
+      dateSpan.textContent = m.dateStr || "";
+      top.append(idxSpan, dateSpan);
+
+      const txt = document.createElement("div");
+      txt.className = "dd-item-text";
+      txt.dir = "auto";
+      txt.textContent = m.text.replace(/\s+/g, " ").trim();
+
+      item.append(top, txt);
+      item.onclick = () => selectDropdownValue(idx);
+
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "dd-jump";
+      jumpBtn.title = "Jump to message in chat";
+      jumpBtn.setAttribute("aria-label", `Jump to message ${idxLabel} in chat`);
+      jumpBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7"/><polyline points="7 7 17 7 17 17"/></svg>`;
+      jumpBtn.onclick = e => {
+        e.stopPropagation();
+        jumpToMessage(m);
+      };
+
+      row.append(item, jumpBtn);
+      ddList.append(row);
+    });
+
+    if (matchCount === 0) {
+      const empty = document.createElement("div");
+      empty.className = "dd-empty";
+      empty.textContent = "No matching messages";
+      ddList.append(empty);
+    }
+  }
+
+  function openDropdown(side) {
+    if (openDropdownSide === side) {
+      closeDropdown();
+      return;
+    }
+    stopDomPicker();
+    openDropdownSide = side;
+    $("#btn-start").classList.toggle("open", side === "start");
+    $("#btn-end").classList.toggle("open", side === "end");
+    $("#btn-start").setAttribute("aria-expanded", String(side === "start"));
+    $("#btn-end").setAttribute("aria-expanded", String(side === "end"));
+
+    const dd = $("#custom-dropdown");
+    const search = $("#dd-search");
+    search.value = "";
+    renderDropdownItems("");
+    dd.hidden = false;
+    positionDropdown();
+
+    requestAnimationFrame(() => {
+      const selEl = $("#dd-list .selected");
+      if (selEl) selEl.scrollIntoView({ block: "nearest" });
+      search.focus();
+    });
+  }
+
+  function closeDropdown() {
+    if (!openDropdownSide) return;
+    openDropdownSide = null;
+    $("#custom-dropdown").hidden = true;
+    $("#btn-start").classList.remove("open");
+    $("#btn-end").classList.remove("open");
+    $("#btn-start").setAttribute("aria-expanded", "false");
+    $("#btn-end").setAttribute("aria-expanded", "false");
+  }
+
+  function selectDropdownValue(idx) {
+    if (openDropdownSide === "start") {
+      rangeStartIdx = idx;
+    } else if (openDropdownSide === "end") {
+      rangeEndIdx = idx;
+    }
+    closeDropdown();
+    updateRangeInfo();
+  }
+
+  function resetRangeSelection() {
+    rangeStartIdx = -1;
+    rangeEndIdx = -1;
+    closeDropdown();
+    updateRangeInfo();
+  }
+
+  function updateRangeInfo() {
+    const list = scanned?.result?.mine || [];
+    if (!list.length) return;
+
+    for (const [side, index, placeholder] of [
+      ["start", rangeStartIdx, "Select start message…"],
+      ["end", rangeEndIdx, "Select end message…"],
+    ]) {
+      const preview = $("#preview-" + side);
+      const meta = $("#meta-" + side);
+      if (index >= 0 && list[index]) {
+        const item = list[index];
+        preview.classList.remove("empty");
+        preview.textContent = item.text;
+        preview.title = item.text;
+        meta.textContent = "#" + (index + 1) + (item.dateStr ? " · " + item.dateStr : "");
+      } else {
+        preview.classList.add("empty");
+        preview.textContent = placeholder;
+        preview.removeAttribute("title");
+        meta.textContent = "Not selected";
+      }
+    }
+
+    const bar = $("#span-fill");
+    const info = $("#range-info");
+
+    if (rangeStartIdx < 0 || rangeEndIdx < 0) {
+      bar.style.left = "0%";
+      bar.style.width = "0%";
+      info.classList.add("empty");
+      info.textContent = "0 messages selected";
+    } else {
+      const minIdx = Math.min(rangeStartIdx, rangeEndIdx);
+      const maxIdx = Math.max(rangeStartIdx, rangeEndIdx);
+      const count = maxIdx - minIdx + 1;
+      const swappedNote = rangeStartIdx > rangeEndIdx ? " · Reversed" : "";
+      info.classList.remove("empty");
+      info.textContent = `${count} message${s(count)} selected · #${minIdx + 1}–#${maxIdx + 1}${swappedNote}`;
+      bar.style.left = (100 * minIdx / list.length) + "%";
+      bar.style.width = Math.max(1, 100 * count / list.length) + "%";
+    }
+
+    if (!pickingTarget) $("#pick-note").textContent = "";
+    if (phase === "ready") render();
+  }
+
+  $("#btn-start").onclick = () => openDropdown("start");
+  $("#btn-end").onclick = () => openDropdown("end");
+  $("#dd-search").oninput = e => renderDropdownItems(e.target.value);
+  $("#dd-search").onkeydown = e => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeDropdown();
+    }
+  };
+
+  document.addEventListener("pointerdown", e => {
+    if (!openDropdownSide) return;
+    const path = e.composedPath();
+    if (!path.includes($("#custom-dropdown")) && !path.includes($("#btn-start")) && !path.includes($("#btn-end"))) {
+      closeDropdown();
+    }
+  }, true);
+
+  /* ---------- DOM Picker ---------- */
+
+  function updateHighlightBoxPosition() {
+    if (!hoveredDomEl || !highlightBoxEl || !document.contains(hoveredDomEl)) {
+      if (highlightBoxEl) highlightBoxEl.style.display = "none";
+      return;
+    }
+    const rect = hoveredDomEl.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) {
+      highlightBoxEl.style.display = "none";
+      return;
+    }
+    const cs = getComputedStyle(hoveredDomEl);
+    const tl = parseFloat(cs.borderTopLeftRadius) || 0;
+    const tr = parseFloat(cs.borderTopRightRadius) || 0;
+    const br = parseFloat(cs.borderBottomRightRadius) || 0;
+    const bl = parseFloat(cs.borderBottomLeftRadius) || 0;
+    const pad = 3;
+
+    highlightBoxEl.style.display = "block";
+    highlightBoxEl.style.left = `${rect.left - pad}px`;
+    highlightBoxEl.style.top = `${rect.top - pad}px`;
+    highlightBoxEl.style.width = `${rect.width + pad * 2}px`;
+    highlightBoxEl.style.height = `${rect.height + pad * 2}px`;
+    highlightBoxEl.style.borderRadius = (tl || tr || br || bl)
+      ? `${tl + pad}px ${tr + pad}px ${br + pad}px ${bl + pad}px`
+      : "18px";
+  }
+
+  function clearHoverHighlight() {
+    hoveredDomEl = null;
+    if (highlightBoxEl) {
+      highlightBoxEl.style.display = "none";
+    }
+  }
+
+  function stopDomPicker() {
+    pickingTarget = null;
+    $("#pick-note").textContent = "";
+    clearHoverHighlight();
+    if (highlightBoxEl) {
+      highlightBoxEl.remove();
+      highlightBoxEl = null;
+    }
+    if (pickerStyleEl) {
+      pickerStyleEl.remove();
+      pickerStyleEl = null;
+    }
+    $("#pick-start").classList.remove("picking");
+    $("#pick-end").classList.remove("picking");
+    document.removeEventListener("mouseover", onPickerHover, true);
+    document.removeEventListener("scroll", updateHighlightBoxPosition, true);
+    document.removeEventListener("click", onPickerClick, true);
+    document.removeEventListener("keydown", onPickerKey, true);
+  }
+
+  function isTransparentBg(bg) {
+    return !bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)";
+  }
+
+  function getExactBubbleElement(container, target, ignoreVisibility = false) {
+    const candidates = [container, ...container.querySelectorAll("div, a, img, video, audio")];
+    let best = null;
+    let bestScore = -1;
+
+    for (const el of candidates) {
+      if (!ignoreVisibility && !visible(el)) continue;
+      if (el.closest(CONTROL) && el.getAttribute("role") !== "button") continue;
+      const aria = norm(el.getAttribute("aria-label"));
+      if (PREFIXES.some(p => aria.startsWith(p))) continue;
+
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 22 || rect.height < 22) continue;
+
+      const cs = getComputedStyle(el);
+      const hasBg = !isTransparentBg(cs.backgroundColor);
+      const radius = parseFloat(cs.borderTopLeftRadius) || 0;
+      const isMedia = el.tagName === "IMG" || el.tagName === "VIDEO" || el.querySelector("audio, svg[aria-label]");
+
+      if (!hasBg && radius < 10 && !isMedia) continue;
+
+      let score = 0;
+      if (hasBg) score += 10;
+      if (radius >= 12) score += 8;
+      if (isMedia) score += 5;
+      if (target && (el === target || el.contains(target))) score += 6;
+      score -= rect.width / 1000;
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    return best || container;
+  }
+
+  function findMessageRowFromEventTarget(target) {
+    const result = scanned?.result;
+    if (!result || scanned.thread !== thread() || !target?.closest || host.contains(target)) return null;
+
+    const ctrl = target.closest(CONTROL);
+    if (ctrl && ctrl.getBoundingClientRect().width < 44 && ctrl.getBoundingClientRect().height < 44) {
+      return null;
+    }
+
+    const container = target.closest('[role="article"],[role="gridcell"],[role="row"]');
+    if (!container) return null;
+    const group = container.closest('[role="group"][tabindex="-1"],[role="row"]') || container;
+    const authors = new Set();
+    for (const control of group.querySelectorAll("[aria-label]")) {
+      const label = norm(control.getAttribute("aria-label"));
+      const prefix = PREFIXES.find(p => label.startsWith(p));
+      if (prefix) authors.add(label.slice(prefix.length).trim());
+    }
+    const me = norm(result.me);
+    if (authors.size) {
+      if (!me || authors.size !== 1 || !authors.has(me)) return null;
+      return getExactBubbleElement(container, target);
+    }
+
+    const id = extractMessageIdFromDom(target) || extractMessageIdFromDom(container);
+    return id && result.mine.some(m => String(m.id) === id) ? getExactBubbleElement(container, target) : null;
+  }
+
+  function onPickerHover(e) {
+    if (!pickingTarget) return;
+    const bubble = findMessageRowFromEventTarget(e.target);
+    if (bubble === hoveredDomEl) return;
+    hoveredDomEl = bubble;
+    updateHighlightBoxPosition();
+  }
+
+  function onPickerKey(e) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      stopDomPicker();
+      render();
+    }
+  }
+
+  function onPickerClick(e) {
+    if (!pickingTarget) return;
+    if (host.contains(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const list = scanned?.result?.mine || [];
+    const bubble = findMessageRowFromEventTarget(e.target);
+    if (!bubble) {
+      clearHoverHighlight();
+      return;
+    }
+    let matchedIdx = -1;
+
+    const domId = extractMessageIdFromDom(e.target) || extractMessageIdFromDom(bubble);
+    if (domId) {
+      matchedIdx = list.findIndex(m => String(m.id) === domId);
+    }
+
+    if (matchedIdx === -1) {
+      const clickedText = norm(bubble.innerText || e.target.innerText);
+      if (clickedText) {
+        const candidates = list
+          .map((m, idx) => ({ idx, t: norm(m.text) }))
+          .filter(x => x.t && !x.t.startsWith("[") && (clickedText.includes(x.t) || x.t.includes(clickedText)));
+        if (candidates.length) {
+          matchedIdx = candidates[candidates.length - 1].idx;
+        }
+      }
+    }
+
+    const targetSide = pickingTarget;
+    stopDomPicker();
+
+    if (matchedIdx !== -1) {
+      if (targetSide === "start") {
+        rangeStartIdx = matchedIdx;
+      } else {
+        rangeEndIdx = matchedIdx;
+      }
+      updateRangeInfo();
+    } else {
+      $("#pick-note").textContent = "Couldn’t match that message. Choose one from the list.";
+    }
+  }
+
+  function startDomPicker(side) {
+    closeDropdown();
+    if (pickingTarget === side) {
+      stopDomPicker();
+      return;
+    }
+    stopDomPicker();
+    pickingTarget = side;
+
+    pickerStyleEl = document.createElement("style");
+    pickerStyleEl.id = "igc-picker-cursor";
+    pickerStyleEl.textContent = `
+      [role="main"] *, [role="grid"] *, [role="row"] * {
+        cursor: pointer !important;
+        user-select: none !important;
+      }
+    `;
+    document.head.append(pickerStyleEl);
+
+    highlightBoxEl = document.createElement("div");
+    highlightBoxEl.style.cssText = [
+      "position:fixed",
+      "display:none",
+      "pointer-events:none",
+      "z-index:2147483646",
+      "box-sizing:border-box",
+      "border:2px dashed #7ee0b9",
+      "background:rgba(126,224,185,0.08)",
+      "transition:all 60ms ease-out",
+    ].join(";");
+    document.body.append(highlightBoxEl);
+
+    $(side === "start" ? "#pick-start" : "#pick-end").classList.add("picking");
+    $("#pick-note").textContent = `Click your ${side === "start" ? "first" : "last"} message in the chat. Press Esc to cancel.`;
+    document.addEventListener("mouseover", onPickerHover, true);
+    document.addEventListener("scroll", updateHighlightBoxPosition, true);
+    document.addEventListener("click", onPickerClick, true);
+    document.addEventListener("keydown", onPickerKey, true);
+  }
+
+  $("#tab-all").onclick = () => {
+    stopDomPicker();
+    closeDropdown();
+    cleanMode = "all";
+    $("#tab-all").classList.add("active");
+    $("#tab-range").classList.remove("active");
+    $("#range-box").hidden = true;
+    render();
+  };
+
+  $("#tab-range").onclick = () => {
+    cleanMode = "range";
+    $("#tab-range").classList.add("active");
+    $("#tab-all").classList.remove("active");
+    $("#range-box").hidden = false;
+    updateRangeInfo();
+    render();
+  };
+
+  $("#pick-start").onclick = () => startDomPicker("start");
+  $("#pick-end").onclick = () => startDomPicker("end");
 
   function chime() {
     try {
@@ -467,6 +1782,14 @@
 
   function getActiveChatName() {
     if (!current) return "";
+
+    const activeThreadBtn = document.querySelector('[role="button"][aria-pressed="true"]');
+    if (activeThreadBtn && visible(activeThreadBtn)) {
+      const titleSpan = activeThreadBtn.querySelector("span[title]");
+      const title = titleSpan?.getAttribute("title")?.trim();
+      if (title) return title;
+    }
+
     const ignored = new Set(["direct", "explore", "reels", "accounts", "stories", "p", "reel"]);
     for (const a of document.querySelectorAll('a[href^="/"]')) {
       const rect = a.getBoundingClientRect();
@@ -480,6 +1803,20 @@
         return "@" + slug;
       }
     }
+
+    for (const el of document.querySelectorAll("h1, h2, h3, span[title]")) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 0 || rect.top > 90 || rect.left < innerWidth * 0.28 || rect.width === 0) continue;
+      const txt = (el.getAttribute("title") || el.innerText || "").trim().split("\n")[0];
+      if (txt && txt.length <= 50 && !/^(messages|notes|demandes|requests|en ligne|active)/i.test(txt)) {
+        return txt;
+      }
+    }
+
+    if (scanned?.thread === current && scanned.title) {
+      return scanned.title;
+    }
+
     const authors = [...new Set(menus().values())];
     if (authors.length === 1) return authors[0];
     if (scanned?.thread === current && scanned.others.length) {
@@ -500,13 +1837,22 @@
     $("#who").title = names;
     $("#spinner").hidden = phase !== "scanning";
     $("#big").textContent = vBig;
+    $("#big-extra").hidden = !vBigExtra;
+    $("#big-extra").textContent = vBigExtra;
     $("#sub").textContent = vSub;
+
+    const showRangeControls = phase === "ready" && (found || 0) > 0;
+    $("#mode-tabs").hidden = !showRangeControls;
+    $("#range-box").hidden = !(showRangeControls && cleanMode === "range");
 
     const primary = $("#primary");
     const secondary = $("#secondary");
     primary.className = "";
     secondary.hidden = true;
     primary.disabled = false;
+
+    const selectedCount = getSelectedMessages().length;
+
     switch (phase) {
       case "idle":
         primary.textContent = "Scan chat";
@@ -519,7 +1865,10 @@
         primary.className = "ghost";
         break;
       case "ready":
-        primary.textContent = "Delete all";
+        primary.textContent = cleanMode === "range"
+          ? `Delete ${selectedCount}`
+          : "Delete all";
+        primary.disabled = selectedCount === 0;
         secondary.textContent = "Rescan";
         secondary.hidden = false;
         break;
@@ -545,7 +1894,7 @@
     }
 
     const tab = phase === "cleaning" || phase === "paused" ? `⏳ ${pct}% · ${baseTitle}`
-      : phase === "scanning" ? `🔍 ${found ?? 0} · ${baseTitle}`
+      : phase === "scanning" ? `🔍 ${found ?? 0}/${scannedTotal} · ${baseTitle}`
       : phase === "done" ? `✓ Done · ${baseTitle}` : baseTitle;
     if (document.title !== tab) document.title = tab;
   }
@@ -570,31 +1919,48 @@
       else render();
       return;
     }
+    jumpToken++;
+    S.jumpHijack = null;
+    removeJumpOverlay();
+    stopDomPicker();
+    closeDropdown();
     abortCurrentJob();
     current = next;
     found = null;
+    scannedTotal = 0;
     removed = failed = total = 0;
     startTs = endTs = 0;
     scanned = null;
     remainingIds = null;
+    rangeStartIdx = -1;
+    rangeEndIdx = -1;
+    cleanMode = "all";
+    $("#tab-all").classList.add("active");
+    $("#tab-range").classList.remove("active");
     idleView();
   }
 
   function toggleMinimize(forceState) {
+    closeDropdown();
     const card = $("#card");
     const next = typeof forceState === "boolean" ? forceState : !card.classList.contains("minimized");
     card.classList.toggle("minimized", next);
     $("#min").setAttribute("aria-label", next ? "Expand" : "Minimize");
-    $("#min").title = next ? "Agrandir" : "Réduire";
+    $("#min").title = next ? "Expand" : "Minimize";
   }
 
   function destroy() {
     destroyed = true;
+    jumpToken++;
+    S.jumpHijack = null;
+    removeJumpOverlay();
+    stopDomPicker();
+    closeDropdown();
     abortCurrentJob();
     clearInterval(syncInterval);
     window.removeEventListener("popstate", sync);
     document.title = baseTitle;
-    if (S.restoreXHR) S.restoreXHR();
+    if (S.restoreNetwork) S.restoreNetwork();
     delete window.__igc;
     host.remove();
   }
@@ -606,6 +1972,7 @@
   function draggable(handle) {
     handle.addEventListener("pointerdown", e => {
       if (e.button !== 0 || e.target.closest("button")) return;
+      closeDropdown();
       const rect = host.getBoundingClientRect();
       const dx = e.clientX - rect.left;
       const dy = e.clientY - rect.top;
@@ -647,25 +2014,26 @@
     }
   }
 
-  /* ---------- Work ---------- */
+  /* ---------- Work (100% Background, Zero Scroll) ---------- */
 
-  async function findThread(task) {
-    const fbid = S.threads[current] || await autoFbid(task);
-    const candidates = [...new Set([fbid, current].filter(Boolean))];
+  async function findThreadSilently(task) {
+    const fiberIds = harvestThreadCandidatesFromFiber();
+    const candidates = [...new Set([S.threads[current], current, ...fiberIds].filter(id => id && id !== ME))];
+
     for (const id of candidates) {
       try {
         const result = await scanAll(task, id);
-        if (result.mine.length > 0 || result.others.length > 0 || result.me) {
+        if (result.valid) {
           S.threads[current] = id;
           return result;
         }
       } catch (e) {
         if (e.stop || e.is429) throw e;
-        console.error(`[InstaCleaner] Échec sur candidate ID ${id}:`, e);
       }
     }
-    console.error("[InstaCleaner] Impossible d'identifier le thread_id. Scrolle un peu vers le haut dans le chat.");
-    return { mine: [], others: [], me: "" };
+
+    console.error("[InstaCleaner] Could not resolve thread ID silently.");
+    return { valid: false, mine: [], totalScanned: 0, others: [], me: "", title: "" };
   }
 
   function progress() {
@@ -680,18 +2048,15 @@
   async function run(type, isResume = false) {
     sync();
     if (destroyed || !current || job) return;
+    jumpToken++;
+    S.jumpHijack = null;
+    removeJumpOverlay();
+    stopDomPicker();
+    closeDropdown();
+
     if (!S.tpl && !extractParams()) {
-      set("scanning", "…", "Initializing");
-      const any = menus().keys().next().value;
-      const pane = any && paneFor(any);
-      if (pane) {
-        pane.scrollBy({ top: -150, behavior: "instant" });
-        await sleep(400);
-      }
-      if (!S.tpl) {
-        console.error("[InstaCleaner] Impossible de récupérer fb_dtsg. Scrolle la conversation.");
-        return idleView();
-      }
+      console.error("[InstaCleaner] Could not read fb_dtsg.");
+      return idleView();
     }
 
     lastRun = type;
@@ -706,7 +2071,10 @@
     }
     startTs = performance.now();
     endTs = 0;
-    if (type === "scan") found = 0;
+    if (type === "scan") {
+      found = 0;
+      scannedTotal = 0;
+    }
 
     try {
       let result;
@@ -716,37 +2084,45 @@
         queue = [...remainingIds];
       } else if (type === "clean" && scanned?.thread === current && scanned.result) {
         result = scanned.result;
-        queue = [...result.mine];
+        queue = getSelectedMessages();
       } else {
-        set("scanning", "0", "messages found so far");
-        result = await findThread(task);
-        scanned = { thread: current, others: result.others, result };
-        queue = [...result.mine];
+        set("scanning", "0", "messages found so far", "/ 0");
+        result = await findThreadSilently(task);
+        scanned = { thread: current, others: result.others, title: result.title, result };
+        queue = getSelectedMessages();
       }
 
       if (type === "scan") {
         found = result.mine.length;
+        scannedTotal = result.totalScanned;
         endTs = performance.now();
         const scanSec = ((endTs - startTs) / 1000).toFixed(2);
-        if (!found) return set("done", "Clean", `0 message (${scanSec}s)`);
-        return set("ready", String(found), `message${s(found)} trouvé${s(found)} en ${scanSec}s`);
+        if (!found) return set("done", "Clean", `0 messages (${scanSec}s)`);
+        resetRangeSelection();
+        return set("ready", String(found), `message${s(found)} found in ${scanSec}s`, `/ ${scannedTotal}`);
       }
 
-      scanned = { thread: current, others: scanned?.others || result?.others || [], result: null };
+      const meUsername = result?.me || "";
+      scanned = {
+        thread: current,
+        others: scanned?.others || result?.others || [],
+        title: scanned?.title || result?.title || "",
+        result: null,
+      };
       startTs = performance.now();
       totalHttpReqs = 0;
 
       if (!S.longIds[current]) {
         set("cleaning", "…", "Preparing");
-        if (!result?.me) {
-          console.error("[InstaCleaner] Aucun de tes messages trouvé pour récupérer le longId.");
+        const resolved = await resolveLongIdVerified(task, meUsername, queue);
+        if (!resolved || !S.longIds[current]) {
+          console.error("[InstaCleaner] Could not resolve the thread ID silently.");
           return idleView();
         }
-        const ok = await learnLongId(task, result.me);
-        if (!ok) return idleView();
-        removed = 1;
-        result = await scanAll(task, S.threads[current], true);
-        queue = [...result.mine];
+        if (resolved !== "__NO_MSG_REMOVED__") {
+          removed = 1;
+          queue = queue.filter(m => m.id !== resolved);
+        }
       }
 
       if (!isResume) {
@@ -776,9 +2152,8 @@
           } else {
             failed++;
             doneSet.add(item.id);
-            console.error(`[InstaCleaner] Échec suppression msg ${item.id}`, res);
+            console.error(`[InstaCleaner] Failed to delete message ${item.id}`, res);
           }
-          // Met à jour la liste restante en cas de Stop
           remainingIds = remainingIds.filter(m => !doneSet.has(m.id));
           progress();
         }
@@ -791,7 +2166,7 @@
       endTs = performance.now();
       const totalSec = ((endTs - startTs) / 1000).toFixed(2);
       const rps = (totalHttpReqs / Math.max(0.05, totalSec)).toFixed(1);
-      set("done", "Done", `${removed} deleted in ${totalSec}s (${rps} req/s)` + (failed ? ` · ${failed} failed (voir console)` : ""));
+      set("done", "Done", `${removed} deleted in ${totalSec}s (${rps} req/s)` + (failed ? ` · ${failed} failed (see console)` : ""));
       chime();
     } catch (error) {
       if (!destroyed && job === task && !error.stop) {
@@ -801,7 +2176,7 @@
         if (error.is429) {
           set("error", "429 Rate Limit", error.message);
         } else {
-          console.error("[InstaCleaner] Erreur fatale :", error);
+          console.error("[InstaCleaner] Fatal error:", error);
           idleView();
         }
       }
@@ -821,6 +2196,7 @@
       set("stopped", "Stopped", `${removed} deleted · ${left} left`);
     } else {
       found = null;
+      scannedTotal = 0;
       idleView();
     }
   }
@@ -830,7 +2206,11 @@
     switch (phase) {
       case "idle": return void run("scan");
       case "scanning": case "cleaning": case "paused": return stop();
-      case "ready": return set("confirm", "Delete?", `${found} message${s(found)}, for everyone. This can't be undone.`);
+      case "ready": {
+        const count = getSelectedMessages().length;
+        const label = cleanMode === "range" ? `${count} message${s(count)} in this range` : `${count} message${s(count)}`;
+        return set("confirm", "Delete?", `${label}, for everyone. This can't be undone.`);
+      }
       case "confirm": return void run("clean", false);
       case "done": return void run("scan");
       case "stopped": return void run("clean", true);
@@ -842,7 +2222,7 @@
     sync();
     switch (phase) {
       case "ready": case "stopped": return void run("scan");
-      case "confirm": return set("ready", String(found), `message${s(found)} · prêt`);
+      case "confirm": return set("ready", String(found), `message${s(found)} · ready`, `/ ${scannedTotal}`);
       case "done": return destroy();
     }
   };
