@@ -5,6 +5,9 @@
   const DOC_LIST = "40498074069838002";   // IGDMessageListOffMsysQuery
   const DOC_UNSEND = "26948700068153789"; // IGDMessageUnsendDialogOffMsysMutation
   const INITIAL_CONCURRENCY = 40;
+  const MIN_CONCURRENCY = 2;
+  const RATE_LIMIT_PAUSE_MS = [30000, 60000, 120000, 300000]; // pause croissante à chaque 429
+  const MAX_RATE_LIMIT_PAUSES = RATE_LIMIT_PAUSE_MS.length;
   const CONTROL = 'button,[role="button"],[role="menuitem"]';
   const PREFIXES = ["voir plus d'options pour le message de ", "see more options for message from "];
   const REMOVE = ["retirer", "annuler l'envoi", "annuler l'envoi du message", "unsend", "remove"];
@@ -2133,16 +2136,50 @@
       const doneSet = new Set();
       progress();
 
+      // Sur 429 : au lieu d'abandonner, on met tout en pause (compte à rebours),
+      // on divise la concurrence par deux et on reprend les messages restants.
+      let concurrency = INITIAL_CONCURRENCY;
+      let active = 0;
+      let pauseUntil = 0;
+      let pauses = 0;
+      const waitPause = async () => {
+        while (performance.now() < pauseUntil) {
+          check(task);
+          const left = Math.ceil((pauseUntil - performance.now()) / 1000);
+          set("cleaning", `${removed}/${total}`, `Rate limited · resuming in ${left}s (${concurrency} parallel)`);
+          await sleep(500);
+        }
+      };
+
       const worker = async () => {
         while (true) {
           check(task);
+          if (pauseUntil) await waitPause();
+          if (active >= concurrency) { await sleep(150); if (!queue.length) break; continue; }
           const item = queue.shift();
           if (!item) break;
 
-          const res = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
-            message_id: item.id,
-            send_data: { thread_id: S.longIds[current] },
-          });
+          let res;
+          active++;
+          try {
+            res = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
+              message_id: item.id,
+              send_data: { thread_id: S.longIds[current] },
+            });
+          } catch (e) {
+            if (!e.is429) throw e;
+            queue.unshift(item); // le message n'a pas été traité
+            if (performance.now() >= pauseUntil) {
+              if (pauses >= MAX_RATE_LIMIT_PAUSES) throw e;
+              const ms = RATE_LIMIT_PAUSE_MS[pauses++];
+              concurrency = Math.max(MIN_CONCURRENCY, Math.floor(concurrency / 2));
+              pauseUntil = performance.now() + ms;
+              console.warn(`[InstaCleaner] ${e.message} · pause ${ms / 1000}s, concurrency → ${concurrency}`);
+            }
+            continue;
+          } finally {
+            active--;
+          }
 
           check(task);
 
