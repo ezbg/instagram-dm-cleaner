@@ -5,6 +5,8 @@
   const DOC_LIST = "40498074069838002";   // IGDMessageListOffMsysQuery
   const DOC_UNSEND = "26948700068153789"; // IGDMessageUnsendDialogOffMsysMutation
   const INITIAL_CONCURRENCY = 40;
+  const MIN_CONCURRENCY = 2;
+  const RATE_LIMIT_PAUSE_MS = [30000, 60000, 120000, 300000]; // pause croissante à chaque 429
   const CONTROL = 'button,[role="button"],[role="menuitem"]';
   const PREFIXES = ["voir plus d'options pour le message de ", "see more options for message from "];
   const REMOVE = ["retirer", "annuler l'envoi", "annuler l'envoi du message", "unsend", "remove"];
@@ -245,6 +247,7 @@
   const fail = (message, flags) => Object.assign(new Error(message), flags);
   let cooldownUntil = 0;
   let lastStatus = 0;
+  let ratePauseUntil = 0;
   let reqCounter = 0;
   let totalHttpReqs = 0;
 
@@ -436,18 +439,63 @@
   // Deletes every message of `queue`. `pending` always holds what is left, including requests cut off mid-flight.
   async function unsendAll(task, queue, threadId) {
     let badStreak = 0;
+
+    // Sur 429 : tout le monde se met en pause (compte à rebours), la concurrence est divisée par deux,
+    // puis les messages restants reprennent. Au moins le Retry-After demandé, même s'il dépasse le palier.
+    let concurrency = INITIAL_CONCURRENCY;
+    let active = 0;
+    let pauses = 0;
+    ratePauseUntil = 0;
+    const onRateLimit = error => {
+      if (Date.now() >= ratePauseUntil) {
+        if (pauses >= RATE_LIMIT_PAUSE_MS.length) throw error;
+        concurrency = Math.max(MIN_CONCURRENCY, Math.floor(concurrency / 2));
+        ratePauseUntil = Date.now() + RATE_LIMIT_PAUSE_MS[pauses++];
+        console.warn(`[InstaCleaner] ${error.message} · pause ${pauses}/${RATE_LIMIT_PAUSE_MS.length}, ${concurrency} parallel`);
+      }
+      // Kept in cooldownUntil too, so that Stop then Resume can't skip the wait.
+      ratePauseUntil = cooldownUntil = Math.max(ratePauseUntil, cooldownUntil);
+    };
+    const waitPause = async () => {
+      while (Date.now() < ratePauseUntil) {
+        check(task);
+        const left = Math.ceil((ratePauseUntil - Date.now()) / 1000);
+        set("paused", `${removed}/${total}`, `Rate limited · resuming in ${left}s (${concurrency} parallel) · pause ${pauses}/${RATE_LIMIT_PAUSE_MS.length}`);
+        await sleep(Math.min(500, ratePauseUntil - Date.now()));
+      }
+      check(task);
+    };
+
     const worker = async () => {
       while (true) {
         check(task);
+        await waitPause();
+        if (active >= concurrency) {
+          if (!queue.length) break; // whoever still holds a message puts it back and retries it itself
+          await sleep(150);
+          continue;
+        }
         const item = queue.shift();
         if (!item) break;
 
         const sentBefore = item.sent;
         item.sent = true;
-        const res = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
-          message_id: item.id,
-          send_data: { thread_id: threadId },
-        });
+        let res;
+        active++;
+        try {
+          res = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
+            message_id: item.id,
+            send_data: { thread_id: threadId },
+          });
+        } catch (error) {
+          if (!error.is429) throw error;
+          item.sent = sentBefore; // turned away, not processed
+          queue.unshift(item);
+          onRateLimit(error);
+          continue;
+        } finally {
+          active--;
+        }
         check(task);
 
         if (!res) {
@@ -2198,6 +2246,7 @@
 
   function progress() {
     if (destroyed || !job || job.stopped) return;
+    if (Date.now() < ratePauseUntil) return; // the countdown is on screen
     if (phase === "cleaning" && performance.now() - lastPaint < 100) return;
     lastPaint = performance.now();
     const processed = removed + failed + unsure;
@@ -2216,7 +2265,7 @@
     stopDomPicker();
     closeDropdown();
 
-    if (Date.now() < cooldownUntil) return set("error", "429 Rate Limit", "Instagram asked to wait before the next request.");
+    if (Date.now() < cooldownUntil) return set("error", "429 Rate Limit", "Rate limited, wait for the countdown before the next request." + (pending?.size ? ` · ${removed} deleted · ${pending.size} left` : ""));
     if (!S.tpl && !extractParams()) {
       return set("error", "Not ready", "Could not read the session from the page. Reload Instagram and paste the script again.");
     }
@@ -2279,6 +2328,7 @@
         }
       }
 
+      ratePauseUntil = 0;
       progress();
       await unsendAll(task, queue, S.longIds[current]);
 

@@ -24,8 +24,12 @@ Clique sur **Delete all**, vérifie le nombre de messages et l'interlocuteur rap
 
 * **Custom range :** Limite la suppression aux messages compris entre deux bornes, choisies dans la liste ou directement dans le chat.
 * **Stop / Resume :** Interrompt immédiatement les requêtes en cours et permet de reprendre aux messages restants. Une requête coupée en vol a pu aboutir côté Instagram : clique sur **Verify** à la fin pour contrôler.
-* **429 ou coupure réseau :** La suppression s'arrête et garde la liste de ce qui reste. **Retry** reprend, après le délai demandé par Instagram quand il en donne un.
+* **Coupure réseau :** La suppression s'arrête et garde la liste de ce qui reste. **Retry** reprend.
 * **Réduire (`∨`) / Fermer (`×`) :** Replie le panneau sur la barre de titre ou le ferme en nettoyant proprement le script de la page.
+
+## Limite de débit (429)
+
+Instagram limite le nombre de requêtes. Quand une erreur **429** arrive pendant une suppression, le script se met en pause (30 s, puis 60 s, 2 min, 5 min, ou plus si Instagram demande un délai plus long), divise par deux le nombre de requêtes en parallèle et reprend automatiquement les messages restants. Le panneau affiche le compte à rebours. **Stop** marche aussi pendant une pause, mais **Resume** attend la fin du délai. Si un 429 revient après 4 pauses, le script s'arrête et tu peux relancer plus tard avec **Retry**, sans rien perdre. Pendant un scan, un 429 arrête le scan : relance le avec **Retry**.
 
 ## Tests
 
