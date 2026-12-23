@@ -99,6 +99,8 @@
     const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
     const origFetch = window.fetch;
 
+    // The script's own requests skip the hook: it must only learn ids from Instagram's requests, never from its own guesses.
+    S.fetch = (...args) => origFetch.apply(window, args);
     S.restoreNetwork = () => {
       XMLHttpRequest.prototype.open = origOpen;
       XMLHttpRequest.prototype.send = origSend;
@@ -239,6 +241,10 @@
 
   /* ---------- GraphQL ---------- */
 
+  // #region core (loaded as is by test/core.test.mjs)
+  const fail = (message, flags) => Object.assign(new Error(message), flags);
+  let cooldownUntil = 0;
+  let lastStatus = 0;
   let reqCounter = 0;
   let totalHttpReqs = 0;
 
@@ -252,38 +258,44 @@
     p.set("__req", (parseInt(p.get("__req") || "1", 36) + ++reqCounter).toString(36));
 
     let res;
-    try {
-      res = await fetch("/api/graphql", {
-        method: "POST",
-        credentials: "include",
-        signal: task?.abort?.signal,
-        headers: {
-          ...S.headers,
-          "content-type": "application/x-www-form-urlencoded",
-          "x-fb-friendly-name": name,
-        },
-        body: p.toString(),
-      });
-    } catch (netErr) {
-      if (netErr.name === "AbortError" || task?.stopped) {
-        throw Object.assign(new Error("Stopped."), { stop: true });
+    let text;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await S.fetch("/api/graphql", {
+          method: "POST",
+          credentials: "include",
+          signal: task?.abort?.signal,
+          headers: {
+            ...S.headers,
+            "content-type": "application/x-www-form-urlencoded",
+            "x-fb-friendly-name": name,
+          },
+          body: p.toString(),
+        });
+        text = await res.text();
+        break;
+      } catch (netErr) {
+        if (netErr.name === "AbortError" || task?.stopped) throw fail("Stopped.", { stop: true });
+        if (attempt >= 2) throw fail("Instagram can't be reached.", { isNet: true });
+        await sleep(600 * (attempt + 1));
+        if (task) check(task);
       }
-      console.error("[InstaCleaner] Network error:", netErr);
-      return null;
     }
 
     if (task) check(task);
+    lastStatus = res.status;
+
+    if (res.status === 401) throw fail("Instagram refused the session. Reload the page, log in, then paste the script again.", { isAuth: true });
 
     if (res.status === 429) {
+      const retryAfter = Number(res.headers.get("retry-after"));
+      if (retryAfter > 0) cooldownUntil = Date.now() + retryAfter * 1000;
       const elapsedSec = ((performance.now() - startTs) / 1000).toFixed(2);
       const rps = (totalHttpReqs / Math.max(0.05, elapsedSec)).toFixed(1);
       const err = new Error(`HTTP 429 after ${removed} deletions (${totalHttpReqs} requests) in ${elapsedSec}s (${rps} req/s)`);
       err.is429 = true;
       throw err;
     }
-
-    const text = await res.text();
-    if (task) check(task);
 
     let json = null;
     try { json = JSON.parse(text.replace(/^for \(;;\);/, "").split("\n")[0]); } catch {}
@@ -317,6 +329,7 @@
       nodes: (m.edges || []).map(e => e.node).filter(Boolean),
       next: m.page_info?.has_next_page ? m.page_info.end_cursor : null,
       prev: m.page_info?.has_previous_page ? m.page_info.start_cursor : null,
+      ids: Object.values(threadObj).filter(v => typeof v === "string" || typeof v === "number").map(String),
     };
   }
 
@@ -336,7 +349,7 @@
            d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   }
 
-  async function scanAll(task, fbid, silent = false) {
+  async function scanAll(task, fbid, accept = () => true) {
     const rawMine = [];
     const seenMine = new Set();
     const seenAll = new Set();
@@ -346,6 +359,8 @@
     let cursor = null;
     let first = 100;
     let validThread = false;
+    let incomplete = false; // older messages exist but could not be read
+    const ids = new Set();
 
     while (true) {
       check(task);
@@ -355,16 +370,23 @@
         const raw = await gql(task, "IGDMessageListOffMsysQuery", DOC_LIST, listVars(fbid, cursor, first));
         page = parsePage(raw);
       } catch (e) {
-        if (e.stop || e.is429) throw e;
+        if (e.stop || e.is429 || e.isAuth || !validThread) throw e;
+        incomplete = true;
+        break;
       }
       check(task);
       if (!page && first > 20) {
         first = first === 100 ? 50 : 20;
         continue;
       }
-      if (!page) break;
+      if (!page) {
+        incomplete = validThread;
+        break;
+      }
 
+      const firstPage = !validThread;
       validThread = true;
+      page.ids.forEach(id => ids.add(id));
       if (page.title && !threadTitle) threadTitle = page.title;
       if (page.threadId && /^\d{10,}$/.test(String(page.threadId))) {
         S.pageThreadIds[current] = String(page.threadId);
@@ -393,19 +415,69 @@
         });
       }
 
+      if (firstPage && !accept({ ids, seenAll, others })) return { valid: false };
+
       found = rawMine.length;
       scannedTotal = seenAll.size;
-      if (!silent) {
-        set("scanning", String(found), "messages found so far", `/ ${scannedTotal}`);
-      }
+      set("scanning", String(found), "messages found so far", `/ ${scannedTotal}`);
 
       if (!page.next) break;
+      if (page.next === cursor) {
+        incomplete = true;
+        break;
+      }
       cursor = page.next;
     }
 
     const mine = rawMine.reverse().map((item, idx) => ({ ...item, index: idx }));
-    return { valid: validThread, fbid, mine, totalScanned: seenAll.size, others: [...others], me, title: threadTitle };
+    return { valid: validThread, incomplete, fbid, mine, totalScanned: seenAll.size, others: [...others], me, title: threadTitle, ids, seenAll };
   }
+
+  // Deletes every message of `queue`. `pending` always holds what is left, including requests cut off mid-flight.
+  async function unsendAll(task, queue, threadId) {
+    let badStreak = 0;
+    const worker = async () => {
+      while (true) {
+        check(task);
+        const item = queue.shift();
+        if (!item) break;
+
+        const sentBefore = item.sent;
+        item.sent = true;
+        const res = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
+          message_id: item.id,
+          send_data: { thread_id: threadId },
+        });
+        check(task);
+
+        if (!res) {
+          // No usable answer (server error, HTML page): the message was not refused, so it stays pending.
+          if (++badStreak >= 10) throw fail("Instagram keeps returning errors.", { isNet: true });
+          if (!item.retried) {
+            item.retried = true;
+            await sleep(500);
+            queue.push(item);
+            continue;
+          }
+        } else {
+          badStreak = 0;
+        }
+
+        if (res?.data?.direct_unsend_message === true) {
+          removed++;
+        } else if (res && sentBefore) {
+          unsure++;
+        } else {
+          failed++;
+          console.error(`[InstaCleaner] Failed to delete message ${item.id}`, res);
+        }
+        pending.delete(item.id);
+        progress();
+      }
+    };
+    await Promise.all(Array.from({ length: INITIAL_CONCURRENCY }, () => worker()));
+  }
+  // #endregion core
 
   /* ---------- Helpers ---------- */
 
@@ -431,9 +503,9 @@
     return result;
   }
 
-  function action(zone, labels) {
+  function action(zone, labels, ignore) {
     const matches = [...zone.querySelectorAll(CONTROL)].filter(el =>
-      visible(el) && labels.includes(norm(el.innerText || el.getAttribute("aria-label"))));
+      !ignore?.has(el) && visible(el) && labels.includes(norm(el.innerText || el.getAttribute("aria-label"))));
     const controls = matches.filter(el => !matches.some(child => child !== el && el.contains(child)));
     return controls[0];
   }
@@ -494,6 +566,7 @@
       ...fiberIds,
     ].filter(id => id && /^\d{10,}$/.test(id) && id !== ME))];
 
+    // S.longIds may also be filled here by the page itself, when the user unsends a message by hand.
     for (const candId of idCandidates) {
       const testRes = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
         message_id: firstTarget.id,
@@ -521,8 +594,10 @@
     document.head.append(cloak);
 
     try {
+      // Ignore "Remove" buttons that were already on the page: only the one opened by this message counts.
+      const already = new Set([...document.querySelectorAll(CONTROL)].filter(visible));
       inRangeBtn.click();
-      const remove = await waitUntil(task, () => action(document, REMOVE), 2000);
+      const remove = await waitUntil(task, () => action(document, REMOVE, already), 2000);
       if (!remove) return null;
       remove.click();
 
@@ -554,7 +629,7 @@
       [hidden]{display:none!important}
       section{position:relative;font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;color:#eef2f6;
         background:#0f1318;border:1px solid #2a323c;border-radius:20px;box-shadow:0 20px 60px #000a;
-        width:324px;overflow:visible;--accent:#7ee0b9}
+        width:324px;max-width:calc(100vw - 40px);overflow:visible;--accent:#7ee0b9}
       header{display:flex;align-items:center;gap:6px;padding:12px 12px 12px 16px;cursor:grab;
         user-select:none;touch-action:none}
       header:active{cursor:grabbing}
@@ -575,7 +650,7 @@
       .chev{transition:transform .2s ease}
       section.minimized .chev{transform:rotate(180deg)}
       section.minimized main{display:none}
-      main{padding:6px 18px 18px}
+      main{padding:6px 18px 18px;max-height:calc(100vh - 80px);overflow-y:auto}
       .row{display:flex;align-items:center;gap:12px;min-height:46px}
       .spinner{flex:none;width:22px;height:22px;border-radius:50%;border:3px solid #2b3a44;
         border-top-color:var(--accent);animation:spin .8s linear infinite}
@@ -668,6 +743,7 @@
       [data-phase="error"]{--accent:#ff7b7b}
       [data-phase="scanning"],[data-phase="cleaning"]{--accent:#6fd3ee}
       [data-phase="idle"] #big{color:#eef2f6;font-size:26px}
+      [data-phase="error"] #big{font-size:26px}
     </style>
     <section lang="en" id="card" data-phase="idle">
       <header id="drag">
@@ -687,7 +763,7 @@
           <div class="spinner" id="spinner" hidden></div>
           <div class="big-wrap"><div id="big"></div><span id="big-extra" hidden></span></div>
         </div>
-        <div id="sub"></div>
+        <div id="sub" role="status"></div>
 
         <div id="mode-tabs" class="mode-tabs" role="group" aria-label="Messages to delete" hidden>
           <button id="tab-all" class="active" type="button">All messages</button>
@@ -700,7 +776,7 @@
               <label for="btn-start">From</label>
               <button id="pick-start" class="pick-btn" type="button" aria-label="Pick start message in chat"><svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="7.5"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>Pick in chat</button>
             </div>
-            <button id="btn-start" type="button" class="message-field" aria-haspopup="listbox" aria-expanded="false">
+            <button id="btn-start" type="button" class="message-field" aria-haspopup="dialog" aria-expanded="false">
               <span class="meta" id="meta-start"></span>
               <span class="preview empty" dir="auto" id="preview-start"></span>
             </button>
@@ -710,7 +786,7 @@
               <label for="btn-end">To</label>
               <button id="pick-end" class="pick-btn" type="button" aria-label="Pick end message in chat"><svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="7.5"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>Pick in chat</button>
             </div>
-            <button id="btn-end" type="button" class="message-field" aria-haspopup="listbox" aria-expanded="false">
+            <button id="btn-end" type="button" class="message-field" aria-haspopup="dialog" aria-expanded="false">
               <span class="meta" id="meta-end"></span>
               <span class="preview empty" dir="auto" id="preview-end"></span>
             </button>
@@ -720,9 +796,9 @@
           <div id="pick-note" role="status"></div>
         </div>
 
-        <div id="custom-dropdown" role="listbox" hidden>
+        <div id="custom-dropdown" role="dialog" aria-label="Choose a message" hidden>
           <div class="dd-search-wrap">
-            <input id="dd-search" type="text" placeholder="Search by #, text or date…" autocomplete="off" spellcheck="false" />
+            <input id="dd-search" type="text" placeholder="Search by #, text or date…" aria-label="Search messages" autocomplete="off" spellcheck="false" />
           </div>
           <div id="dd-list"></div>
         </div>
@@ -734,7 +810,7 @@
     </section>`;
 
   const $ = sel => root.querySelector(sel);
-  const baseTitle = document.title;
+  const listeners = new AbortController(); // every document / window listener goes away with the panel
 
   let current = null;
   let job = null;
@@ -747,11 +823,14 @@
   let scannedTotal = 0;
   let removed = 0;
   let failed = 0;
+  let unsure = 0; // refused, but already sent once in a request that was cut off: probably gone
   let total = 0;
   let startTs = 0;
   let endTs = 0;
   let scanned = null;
-  let remainingIds = null;
+  let pending = null; // Map id -> message still to delete in the current run
+  let confirmAt = 0;
+  let lastPaint = 0;
   let destroyed = false;
 
   let cleanMode = "all";
@@ -1150,6 +1229,7 @@
       consumed: false,
       getPayload: (() => {
         const p = buildMergedJumpPayload(fbid, msg.pageCursor);
+        p.catch(() => {}); // may never be awaited
         return () => p;
       })(),
     } : null;
@@ -1339,14 +1419,14 @@
     clearBtn.onclick = () => selectDropdownValue(-1);
     ddList.append(clearBtn);
 
-    let matchCount = 0;
+    const matches = [];
     list.forEach((m, idx) => {
-      const idxLabel = `#${idx + 1}`;
-      if (q && !norm(m.text).includes(q) && !idxLabel.includes(q) && !norm(m.dateStr).includes(q)) {
-        return;
-      }
-      matchCount++;
+      if (!q || norm(m.text).includes(q) || `#${idx + 1}`.includes(q) || norm(m.dateStr).includes(q)) matches.push(idx);
+    });
 
+    const addRow = idx => {
+      const m = list[idx];
+      const idxLabel = `#${idx + 1}`;
       const row = document.createElement("div");
       row.className = "dd-row" + (idx === selectedIdx ? " selected" : "");
 
@@ -1384,9 +1464,19 @@
 
       row.append(item, jumpBtn);
       ddList.append(row);
-    });
+    };
 
-    if (matchCount === 0) {
+    // Rows are added as the list scrolls: a chat can hold tens of thousands of messages.
+    let shown = 0;
+    const more = upTo => {
+      while (shown < matches.length && shown < upTo) addRow(matches[shown++]);
+    };
+    more(Math.max(200, matches.indexOf(selectedIdx) + 50));
+    ddList.onscroll = () => {
+      if (ddList.scrollTop + ddList.clientHeight > ddList.scrollHeight - 400) more(shown + 200);
+    };
+
+    if (matches.length === 0) {
       const empty = document.createElement("div");
       empty.className = "dd-empty";
       empty.textContent = "No matching messages";
@@ -1501,7 +1591,9 @@
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
+      const trigger = $(openDropdownSide === "start" ? "#btn-start" : "#btn-end");
       closeDropdown();
+      trigger.focus();
     }
   };
 
@@ -1511,7 +1603,20 @@
     if (!path.includes($("#custom-dropdown")) && !path.includes($("#btn-start")) && !path.includes($("#btn-end"))) {
       closeDropdown();
     }
-  }, true);
+  }, { capture: true, signal: listeners.signal });
+
+  // Holding Enter must not run through "Delete all" and "Yes, delete" in one go.
+  root.addEventListener("keydown", e => {
+    if (e.repeat && (e.key === "Enter" || e.key === " ") && e.target.closest?.("button")) e.preventDefault();
+  });
+
+  // Keep the panel on screen when the window shrinks after it was dragged.
+  window.addEventListener("resize", () => {
+    closeDropdown();
+    if (!host.style.left) return;
+    host.style.left = `${Math.max(0, Math.min(parseFloat(host.style.left), innerWidth - host.offsetWidth))}px`;
+    host.style.top = `${Math.max(0, Math.min(parseFloat(host.style.top), innerHeight - host.offsetHeight))}px`;
+  }, { signal: listeners.signal });
 
   /* ---------- DOM Picker ---------- */
 
@@ -1676,12 +1781,11 @@
     if (matchedIdx === -1) {
       const clickedText = norm(bubble.innerText || e.target.innerText);
       if (clickedText) {
-        const candidates = list
-          .map((m, idx) => ({ idx, t: norm(m.text) }))
-          .filter(x => x.t && !x.t.startsWith("[") && (clickedText.includes(x.t) || x.t.includes(clickedText)));
-        if (candidates.length) {
-          matchedIdx = candidates[candidates.length - 1].idx;
-        }
+        // Without an id, only an unambiguous text counts: a wrong endpoint would delete the wrong messages.
+        const texts = list.map((m, idx) => ({ idx, t: norm(m.text) })).filter(x => x.t && !x.t.startsWith("["));
+        const exact = texts.filter(x => x.t === clickedText);
+        const candidates = exact.length ? exact : texts.filter(x => clickedText.includes(x.t) || x.t.includes(clickedText));
+        if (candidates.length === 1) matchedIdx = candidates[0].idx;
       }
     }
 
@@ -1776,8 +1880,43 @@
         osc.connect(gain).connect(ctx.destination);
         osc.start(t);
         osc.stop(t + 0.45);
+        if (i === 1) osc.onended = () => ctx.close();
       });
     } catch {}
+  }
+
+  // Profile linked in the chat header, "" for groups or when the layout is not recognized.
+  function headerProfile() {
+    const ignored = new Set(["direct", "explore", "reels", "accounts", "stories", "p", "reel"]);
+    for (const a of document.querySelectorAll('a[href^="/"]')) {
+      const rect = a.getBoundingClientRect();
+      if (rect.width === 0 || rect.top < 0 || rect.top > 110 || rect.left < innerWidth * 0.25) continue;
+      const parts = a.getAttribute("href").split("/").filter(Boolean);
+      if (parts.length === 1 && !ignored.has(parts[0])) return parts[0].toLowerCase();
+    }
+    return "";
+  }
+
+  // Is this scanned thread the conversation on screen? true / false, or null when nothing allows to tell.
+  function threadProof({ ids, seenAll, others }, complete) {
+    if (ids.has(current)) return true;
+    const onScreen = [...document.querySelectorAll('[role="article"],[role="gridcell"],[role="row"]')].filter(visible).slice(-40)
+      .map(extractMessageIdFromDom).filter(id => id?.startsWith("mid."));
+    if (onScreen.some(id => seenAll.has(id))) return true;
+    const profile = headerProfile();
+    const people = [...others].map(u => u.toLowerCase());
+    if (profile && people.includes(profile)) return true;
+    if (profile && people.length === 1) return false;
+    if (complete && onScreen.length >= 3) return false;
+    return null;
+  }
+
+  // Who the scanned messages were sent to, taken from the scan itself and not from the page.
+  function scannedChatName() {
+    const names = (scanned?.others || []).map(u => "@" + u);
+    if (names.length === 1) return names[0];
+    if (scanned?.title) return scanned.title;
+    return names.slice(0, 3).join(", ") + (names.length > 3 ? ` +${names.length - 3}` : "");
   }
 
   function getActiveChatName() {
@@ -1827,7 +1966,7 @@
 
   function render() {
     if (destroyed) return;
-    const processed = removed + failed;
+    const processed = removed + failed + unsure;
     const pct = total ? Math.min(100, Math.round(processed / total * 100)) : 0;
     const names = getActiveChatName();
 
@@ -1851,7 +1990,7 @@
     secondary.hidden = true;
     primary.disabled = false;
 
-    const selectedCount = getSelectedMessages().length;
+    const selectedCount = phase === "ready" ? getSelectedMessages().length : 0;
 
     switch (phase) {
       case "idle":
@@ -1889,14 +2028,31 @@
         secondary.hidden = false;
         break;
       case "error":
-        primary.textContent = "Retry";
+        {
+          const wait = Math.ceil((cooldownUntil - Date.now()) / 1000);
+          primary.textContent = wait > 0 ? `Retry in ${wait}s` : "Retry";
+          primary.disabled = wait > 0;
+        }
+        if (pending?.size) {
+          secondary.textContent = "Rescan";
+          secondary.hidden = cooldownUntil > Date.now();
+        }
         break;
     }
 
-    const tab = phase === "cleaning" || phase === "paused" ? `⏳ ${pct}% · ${baseTitle}`
-      : phase === "scanning" ? `🔍 ${found ?? 0}/${scannedTotal} · ${baseTitle}`
-      : phase === "done" ? `✓ Done · ${baseTitle}` : baseTitle;
-    if (document.title !== tab) document.title = tab;
+    setTitle(phase === "cleaning" || phase === "paused" ? `⏳ ${pct}%`
+      : phase === "scanning" ? `🔍 ${found ?? 0}/${scannedTotal}`
+      : phase === "done" ? "✓ Done" : "");
+  }
+
+  // Instagram changes the title too (unread count): prefix it, never freeze it.
+  let pageTitle = document.title;
+  let ownTitle = null;
+  function setTitle(prefix) {
+    if (document.title !== ownTitle) pageTitle = document.title;
+    const next = prefix ? `${prefix} · ${pageTitle}` : pageTitle;
+    if (document.title !== next) document.title = next;
+    ownTitle = prefix ? next : null;
   }
 
   function idleView() {
@@ -1928,10 +2084,10 @@
     current = next;
     found = null;
     scannedTotal = 0;
-    removed = failed = total = 0;
+    removed = failed = unsure = total = 0;
     startTs = endTs = 0;
     scanned = null;
-    remainingIds = null;
+    pending = null;
     rangeStartIdx = -1;
     rangeEndIdx = -1;
     cleanMode = "all";
@@ -1959,7 +2115,8 @@
     abortCurrentJob();
     clearInterval(syncInterval);
     window.removeEventListener("popstate", sync);
-    document.title = baseTitle;
+    setTitle("");
+    listeners.abort();
     if (S.restoreNetwork) S.restoreNetwork();
     delete window.__igc;
     host.remove();
@@ -1985,8 +2142,8 @@
         moved = true;
         const w = host.offsetWidth;
         const h = host.offsetHeight;
-        const x = Math.min(Math.max(0, ev.clientX - dx), innerWidth - w);
-        const y = Math.min(Math.max(0, ev.clientY - dy), innerHeight - h);
+        const x = Math.max(0, Math.min(ev.clientX - dx, innerWidth - w));
+        const y = Math.max(0, Math.min(ev.clientY - dy, innerHeight - h));
         host.style.left = `${x}px`;
         host.style.top = `${y}px`;
         host.style.right = "auto";
@@ -2017,28 +2174,33 @@
   /* ---------- Work (100% Background, Zero Scroll) ---------- */
 
   async function findThreadSilently(task) {
-    const fiberIds = harvestThreadCandidatesFromFiber();
-    const candidates = [...new Set([S.threads[current], current, ...fiberIds].filter(id => id && id !== ME))];
+    const learned = S.threads[current];
+    const candidates = [...new Set([current, learned, ...harvestThreadCandidatesFromFiber()].filter(id => id && id !== ME))];
 
     for (const id of candidates) {
-      try {
-        const result = await scanAll(task, id);
-        if (result.valid) {
-          S.threads[current] = id;
-          return result;
-        }
-      } catch (e) {
-        if (e.stop || e.is429) throw e;
+      // The id in the URL is the open chat. Ids found elsewhere may belong to another conversation of the inbox:
+      // one seen in Instagram's own request must not contradict the screen, a guessed one must be proven.
+      const accepted = (scan, complete) => {
+        if (id === current) return true;
+        const proof = threadProof(scan, complete);
+        return id === learned && complete ? proof !== false : complete ? proof === true : proof !== false;
+      };
+      const result = await scanAll(task, id, scan => accepted(scan, false));
+      if (result.valid && accepted({ ...result, others: new Set(result.others) }, true)) {
+        S.threads[current] = id;
+        return result;
       }
     }
 
-    console.error("[InstaCleaner] Could not resolve thread ID silently.");
-    return { valid: false, mine: [], totalScanned: 0, others: [], me: "", title: "" };
+    if (lastStatus >= 400) throw fail(`Instagram answered HTTP ${lastStatus}. Try again later, or reload the page.`, {});
+    throw fail("Scroll up a little in the chat so Instagram loads older messages, then retry.", { title: "Chat not found" });
   }
 
   function progress() {
     if (destroyed || !job || job.stopped) return;
-    const processed = removed + failed;
+    if (phase === "cleaning" && performance.now() - lastPaint < 100) return;
+    lastPaint = performance.now();
+    const processed = removed + failed + unsure;
     const pct = total ? Math.min(100, Math.round(processed / total * 100)) : 0;
     const elapsedSec = Math.max(0.05, (performance.now() - startTs) / 1000);
     const rps = (totalHttpReqs / elapsedSec).toFixed(1);
@@ -2054,20 +2216,22 @@
     stopDomPicker();
     closeDropdown();
 
+    if (Date.now() < cooldownUntil) return set("error", "429 Rate Limit", "Instagram asked to wait before the next request.");
     if (!S.tpl && !extractParams()) {
-      console.error("[InstaCleaner] Could not read fb_dtsg.");
-      return idleView();
+      return set("error", "Not ready", "Could not read the session from the page. Reload Instagram and paste the script again.");
     }
+
+    // Only delete what was scanned, shown and confirmed. Without that exact list, scan again instead.
+    if (type === "clean" && !(isResume ? pending?.size : scanned?.thread === current && scanned.result)) type = "scan";
 
     lastRun = type;
     const task = { type, thread: current, stopped: false, abort: new AbortController() };
     job = task;
 
-    if (!isResume) {
-      removed = failed = total = totalHttpReqs = 0;
-      remainingIds = null;
-    } else {
-      totalHttpReqs = 0;
+    totalHttpReqs = 0;
+    if (type === "scan" || !isResume) {
+      removed = failed = unsure = total = 0;
+      pending = null;
     }
     startTs = performance.now();
     endTs = 0;
@@ -2077,107 +2241,65 @@
     }
 
     try {
-      let result;
-      let queue;
-
-      if (type === "clean" && isResume && remainingIds?.length) {
-        queue = [...remainingIds];
-      } else if (type === "clean" && scanned?.thread === current && scanned.result) {
-        result = scanned.result;
-        queue = getSelectedMessages();
-      } else {
-        set("scanning", "0", "messages found so far", "/ 0");
-        result = await findThreadSilently(task);
-        scanned = { thread: current, others: result.others, title: result.title, result };
-        queue = getSelectedMessages();
-      }
-
       if (type === "scan") {
+        set("scanning", "0", "messages found so far", "/ 0");
+        const result = await findThreadSilently(task);
+        scanned = { thread: current, others: result.others, title: result.title, me: result.me, result };
         found = result.mine.length;
         scannedTotal = result.totalScanned;
         endTs = performance.now();
         const scanSec = ((endTs - startTs) / 1000).toFixed(2);
-        if (!found) return set("done", "Clean", `0 messages (${scanSec}s)`);
+        const note = result.incomplete ? " · older messages could not be read, rescan to get them" : "";
+        if (!found) return result.incomplete ? set("error", "Incomplete", `0 messages (${scanSec}s)${note}`) : set("done", "Clean", `0 messages (${scanSec}s)`);
         resetRangeSelection();
-        return set("ready", String(found), `message${s(found)} found in ${scanSec}s`, `/ ${scannedTotal}`);
+        return set("ready", String(found), `message${s(found)} found in ${scanSec}s${note}`, `/ ${scannedTotal}`);
       }
 
-      const meUsername = result?.me || "";
-      scanned = {
-        thread: current,
-        others: scanned?.others || result?.others || [],
-        title: scanned?.title || result?.title || "",
-        result: null,
-      };
-      startTs = performance.now();
-      totalHttpReqs = 0;
+      let queue;
+      if (isResume) {
+        queue = [...pending.values()];
+      } else {
+        queue = getSelectedMessages();
+        pending = new Map(queue.map(m => [m.id, m]));
+        found = total = queue.length;
+      }
+      const incomplete = scanned.incomplete || scanned.result?.incomplete;
+      scanned = { ...scanned, incomplete, result: null };
 
       if (!S.longIds[current]) {
         set("cleaning", "…", "Preparing");
-        const resolved = await resolveLongIdVerified(task, meUsername, queue);
+        const resolved = await resolveLongIdVerified(task, scanned.me, queue);
         if (!resolved || !S.longIds[current]) {
-          console.error("[InstaCleaner] Could not resolve the thread ID silently.");
-          return idleView();
+          throw fail("Unsend one message by hand in this chat, then retry.", { title: "Can't delete yet" });
         }
         if (resolved !== "__NO_MSG_REMOVED__") {
-          removed = 1;
+          removed++;
+          pending.delete(resolved);
           queue = queue.filter(m => m.id !== resolved);
         }
       }
 
-      if (!isResume) {
-        total = removed + queue.length;
-        found = total;
-      }
-      remainingIds = queue;
-      const doneSet = new Set();
       progress();
-
-      const worker = async () => {
-        while (true) {
-          check(task);
-          const item = queue.shift();
-          if (!item) break;
-
-          const res = await gql(task, "IGDMessageUnsendDialogOffMsysMutation", DOC_UNSEND, {
-            message_id: item.id,
-            send_data: { thread_id: S.longIds[current] },
-          });
-
-          check(task);
-
-          if (res?.data?.direct_unsend_message === true) {
-            removed++;
-            doneSet.add(item.id);
-          } else {
-            failed++;
-            doneSet.add(item.id);
-            console.error(`[InstaCleaner] Failed to delete message ${item.id}`, res);
-          }
-          remainingIds = remainingIds.filter(m => !doneSet.has(m.id));
-          progress();
-        }
-      };
-
-      await Promise.all(Array.from({ length: INITIAL_CONCURRENCY }, () => worker()));
+      await unsendAll(task, queue, S.longIds[current]);
 
       check(task);
-      remainingIds = null;
+      pending = null;
       endTs = performance.now();
       const totalSec = ((endTs - startTs) / 1000).toFixed(2);
       const rps = (totalHttpReqs / Math.max(0.05, totalSec)).toFixed(1);
-      set("done", "Done", `${removed} deleted in ${totalSec}s (${rps} req/s)` + (failed ? ` · ${failed} failed (see console)` : ""));
+      set("done", "Done", `${removed} deleted in ${totalSec}s (${rps} req/s)` + (failed ? ` · ${failed} failed (see console)` : "") + (unsure ? ` · ${unsure} cut off by the interruption, click Verify to check them` : "") + (incomplete ? " · older messages were not scanned" : ""));
       chime();
     } catch (error) {
       if (!destroyed && job === task && !error.stop) {
         task.stopped = true;
         try { task.abort.abort(); } catch {}
         endTs = performance.now();
+        const left = pending?.size ? ` · ${removed} deleted · ${pending.size} left` : "";
         if (error.is429) {
-          set("error", "429 Rate Limit", error.message);
+          set("error", "429 Rate Limit", error.message + left);
         } else {
-          console.error("[InstaCleaner] Fatal error:", error);
-          idleView();
+          console.error("[InstaCleaner]", error);
+          set("error", error.title || (error.isNet ? "Connection lost" : error.isAuth ? "Logged out" : "Error"), error.message + left);
         }
       }
     } finally {
@@ -2192,8 +2314,7 @@
     abortCurrentJob();
     endTs = performance.now();
     if (cleaning) {
-      const left = remainingIds ? remainingIds.length : Math.max(0, total - removed - failed);
-      set("stopped", "Stopped", `${removed} deleted · ${left} left`);
+      set("stopped", "Stopped", `${removed} deleted · ${pending?.size ?? 0} left`);
     } else {
       found = null;
       scannedTotal = 0;
@@ -2209,20 +2330,25 @@
       case "ready": {
         const count = getSelectedMessages().length;
         const label = cleanMode === "range" ? `${count} message${s(count)} in this range` : `${count} message${s(count)}`;
-        return set("confirm", "Delete?", `${label}, for everyone. This can't be undone.`);
+        const name = scannedChatName();
+        confirmAt = performance.now();
+        return set("confirm", "Delete?", `${label}${name ? ` in the chat with ${name}` : ""}, for everyone. This can't be undone.`);
       }
-      case "confirm": return void run("clean", false);
+      case "confirm":
+        // Same button as "Delete all": a double click must not confirm.
+        if (performance.now() - confirmAt < 600) return;
+        return void run("clean", false);
       case "done": return void run("scan");
       case "stopped": return void run("clean", true);
-      case "error": return void run(lastRun, lastRun === "clean" && !!remainingIds?.length);
+      case "error": return void run(lastRun, lastRun === "clean");
     }
   };
 
   $("#secondary").onclick = () => {
     sync();
     switch (phase) {
-      case "ready": case "stopped": return void run("scan");
-      case "confirm": return set("ready", String(found), `message${s(found)} · ready`, `/ ${scannedTotal}`);
+      case "ready": case "stopped": case "error": return void run("scan");
+      case "confirm": return set("ready", String(found), `message${s(found)} · ready${scanned?.result?.incomplete ? " · older messages could not be read" : ""}`, `/ ${scannedTotal}`);
       case "done": return destroy();
     }
   };
