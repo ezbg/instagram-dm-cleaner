@@ -24,3 +24,6 @@ Vérifie le pseudo de l'interlocuteur affiché dans l'en-tête du panneau, puis 
 
 * **Stop / Resume :** Interrompt immédiatement les requêtes en cours et permet de reprendre exactement aux messages restants.
 * **Réduire (`∨`) / Fermer (`×`) :** Replie le panneau sur la barre de titre ou le ferme en nettoyant proprement le script de la page.
+## Limite de débit (429)
+
+Instagram limite le nombre de requêtes. Quand une erreur **429** arrive pendant une suppression, le script ne s'arrête plus : il se met en pause (30 s, puis 60 s, 2 min, 5 min), divise par deux le nombre de requêtes en parallèle et reprend automatiquement les messages restants. Le panneau affiche le compte à rebours. Après 4 pauses sans succès, il s'arrête et tu peux relancer plus tard avec **Resume**.
